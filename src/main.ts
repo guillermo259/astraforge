@@ -112,18 +112,17 @@ hud.onApplyImportedSave = (data) => {
   void applyModelSetting();
 };
 
-/** Downloads the trial models the first time they are wanted */
+/** Downloads the low-poly models the first time they are wanted */
 async function applyModelSetting(): Promise<void> {
-  if (sim.settings.kitModels) {
+  if (sim.settings.lowPolyModels) {
     try {
       await loadKit();
     } catch {
-      sim.settings.kitModels = false;
-      hud.notify({ kind: 'danger', title: 'Modelos nuevos', message: 'No se pudieron descargar. Se usan los actuales.' });
-      hud.renderAll();
+      // Keep the preference: one bad connection must not switch the models off for good
+      hud.notify({ kind: 'warning', title: 'Modelos nuevos', message: 'No se pudieron descargar. Se usan los clásicos por ahora.' });
     }
   }
-  setKitEnabled(sim.settings.kitModels);
+  setKitEnabled(sim.settings.lowPolyModels);
 }
 
 void applyModelSetting();

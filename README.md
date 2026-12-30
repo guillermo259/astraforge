@@ -36,5 +36,5 @@ Incluye .github/workflows/deploy.yml: al hacer push a main, ejecuta npm test, np
 
 ## Créditos de modelos
 
-Los modelos 3D opcionales (Ajustes → "Modelos 3D nuevos") son del [Space Kit de Kenney](https://kenney.nl/assets/space-kit), licencia CC0. Ver `public/models/kenney-space-kit/License.txt`.
+Los modelos 3D low-poly (activados por defecto; se apagan en Ajustes → "Modelos 3D nuevos") son del [Space Kit de Kenney](https://kenney.nl/assets/space-kit), licencia CC0. Ver `public/models/kenney-space-kit/License.txt`.
 

@@ -116,7 +116,7 @@ export class Simulation {
     highQuality: true,
     meteorEvents: true,
     cameraHintDismissed: false,
-    kitModels: false,
+    lowPolyModels: true,
   };
 
   drones: DroneFlight[] = [];
@@ -1293,7 +1293,7 @@ export class Simulation {
       highQuality: Boolean(save.settings?.highQuality ?? this.settings.highQuality),
       meteorEvents: Boolean(save.settings?.meteorEvents ?? this.settings.meteorEvents),
       cameraHintDismissed: Boolean(save.settings?.cameraHintDismissed ?? this.settings.cameraHintDismissed),
-      kitModels: Boolean(save.settings?.kitModels ?? this.settings.kitModels),
+      lowPolyModels: Boolean(save.settings?.lowPolyModels ?? this.settings.lowPolyModels),
     };
     this.blueprints = [
       ...createBuiltinBlueprints(),
