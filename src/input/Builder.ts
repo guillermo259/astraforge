@@ -30,11 +30,13 @@ export class Builder {
 
   private raycaster = new THREE.Raycaster();
   private pointer = new THREE.Vector2();
+  private groundHit = new THREE.Vector3();
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private ghostGroup = new THREE.Group();
   private previewMesh: THREE.Group | null = null;
   private previewType: BuildingType | null = null;
   private previewKit = false;
+  private previewValid?: boolean;
   private pointerOverCanvas = false;
   private pasteGroup = new THREE.Group();
   private selectionBoxMesh: THREE.Mesh;
@@ -167,7 +169,12 @@ export class Builder {
         dir: rotateDirCW(e.dir),
         filterResource: e.filterResource,
       }));
-      this.startPasteBlueprint(this.pasteEntries);
+      // Rotation preserves entry order and models, only their transforms change.
+      this.pasteEntries.forEach((entry, i) => {
+        const group = this.pasteGroup.children[i];
+        group.position.set(entry.dx, 0, entry.dz);
+        group.rotation.y = dirToYaw(entry.dir);
+      });
     } else {
       const placed = this.buildingUnderPointer();
       if (placed) {
@@ -214,6 +221,8 @@ export class Builder {
     this.ghostGroup.position.set(x, 0, z);
     this.ghostGroup.rotation.y = dirToYaw(this.direction);
 
+    if (this.previewValid === check.ok) return check;
+    this.previewValid = check.ok;
     this.previewMesh?.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mat = (child as THREE.Mesh).material as THREE.MeshStandardMaterial;
@@ -258,6 +267,9 @@ export class Builder {
 
   private onPointerLeave = (): void => {
     this.pointerOverCanvas = false;
+    if (!this.isLeftDown) this.hoveredCell = null;
+    this.tileHighlight.visible = false;
+    this.ghostGroup.visible = false;
     this.onHover?.(null);
   };
 
@@ -270,7 +282,7 @@ export class Builder {
     this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hit = new THREE.Vector3();
+    const hit = this.groundHit;
     if (!this.raycaster.ray.intersectPlane(this.groundPlane, hit)) return null;
     return { x: Math.round(hit.x), z: Math.round(hit.z) };
   }
@@ -284,6 +296,7 @@ export class Builder {
     const refs = createBuildingMesh(this.selectedType);
     refs.statusHalo.visible = false;
     this.previewMesh = refs.group;
+    this.previewValid = undefined;
     this.previewType = this.selectedType;
     this.previewKit = isKitActive();
     this.ghostGroup.add(refs.group);
@@ -568,8 +581,9 @@ export class Builder {
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
-    this.keys.add(e.code);
     if (!this.enabled) return;
+    if (tag === 'BUTTON' && e.code === 'Space' && (e.target as HTMLElement).matches(':focus-visible')) return;
+    this.keys.add(e.code);
 
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
       e.preventDefault();
