@@ -24,7 +24,11 @@ import type {
 } from '../core/Types.ts';
 import type { Builder, HoverInfo } from '../input/Builder.ts';
 import type { SoundEngine } from '../audio/SoundEngine.ts';
-import { ICONS } from './Icons.ts';
+import { buildingIcon, ICONS } from './Icons.ts';
+import type { PerspectiveCamera } from 'three';
+import { headings } from './GuideSteps.ts';
+import { Tutorial } from './Tutorial.ts';
+import './hud.css';
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -37,12 +41,13 @@ export class Hud {
   private drawerOpen = false;
   private drawerTab: DrawerTab = 'recipes';
   private objectiveCollapsed = false;
-  private titleVisible = true;
   private hoverInfo: HoverInfo | null = null;
   private lastUiSync = 0;
+  private previousTool: BuildingType = 'rail';
+  private dockState = '';
+  private dockScroll = new Map<BuildingCategory, number>();
   private renderedHtml = new WeakMap<Element, string>();
 
-  private titleEl!: HTMLElement;
   private topBarEl!: HTMLElement;
   private objectiveEl!: HTMLElement;
   private eventBannerEl!: HTMLElement;
@@ -52,12 +57,11 @@ export class Hud {
   private toastContainer!: HTMLElement;
   private modalRoot!: HTMLElement;
 
-  onStartGame?: () => void;
   onFocusIsland?: (x: number, z: number, dist: number) => void;
   onQualityChange?: (high: boolean) => void;
   onModelsChange?: (kit: boolean) => void;
   onResetSave?: () => void;
-  onSaveNow?: () => void;
+  onSaveNow?: () => boolean;
   onApplyImportedSave?: (data: ReturnType<Simulation['serialize']>) => void;
 
   private root: HTMLElement;
@@ -65,7 +69,7 @@ export class Hud {
   private sim: Simulation;
   private builder: Builder;
   private audio: SoundEngine;
-  private hasExistingSave: boolean;
+  private tutorial: Tutorial;
 
   constructor(
     root: HTMLElement,
@@ -73,49 +77,43 @@ export class Hud {
     sim: Simulation,
     builder: Builder,
     audio: SoundEngine,
-    hasExistingSave: boolean,
+    camera: PerspectiveCamera,
   ) {
     this.root = root;
     this.popupsLayer = popupsLayer;
     this.sim = sim;
     this.builder = builder;
     this.audio = audio;
-    this.hasExistingSave = hasExistingSave;
     this.mount();
-    this.renderAll();
+    this.tutorial = new Tutorial(root, sim, builder, camera);
+    this.tutorial.onFocus = (x, z, distance) => this.onFocusIsland?.(x, z, distance);
+    this.tutorial.onChange = () => {
+      this.renderAll();
+      this.onSaveNow?.();
+    };
+    const compact = window.matchMedia('(max-width: 700px), (max-height: 520px)');
+    this.objectiveCollapsed = compact.matches;
+    compact.addEventListener('change', () => {
+      this.objectiveCollapsed = compact.matches;
+      this.renderObjective();
+      this.syncGuide();
+    });
   }
 
   private mount(): void {
     this.root.innerHTML = `
-      <div id="title-overlay" class="title-overlay">
-        <div class="title-card">
-          <div class="title-mark">ASTRAFORGE</div>
-          <p class="title-sub">Micro-Planta de Automatización en Asteroides</p>
-          <div class="title-actions">
-            <button id="btn-start" class="btn-primary btn-lg">${this.hasExistingSave ? 'Continuar Partida' : 'Iniciar Planta'}</button>
-            ${this.hasExistingSave ? '<button id="btn-new-game" class="btn-ghost">Nueva</button>' : ''}
-          </div>
-          <div class="title-hints">
-            <span>Clic izq: Construir</span>
-            <span>Clic der: Orbitar</span>
-            <span>R: Rotar</span>
-            <span>X: Demoler</span>
-            <span>WASD: Panear</span>
-          </div>
-        </div>
-      </div>
-
       <header id="top-bar" class="top-bar hidden"></header>
       <div id="event-banner" class="event-banner hidden"></div>
       <aside id="objective-card" class="objective-card hidden"></aside>
       <section id="build-dock" class="build-dock hidden"></section>
       <aside id="side-drawer" class="side-drawer hidden"></aside>
+      <div id="guide-marker" aria-hidden="true" hidden><span></span></div>
+      <aside id="guide-bubble" aria-label="Guía de la fase" hidden></aside>
       <div id="hover-tooltip" class="hover-tooltip hidden"></div>
       <div id="toast-container" class="toast-container"></div>
       <div id="modal-root" class="modal-root hidden"></div>
     `;
 
-    this.titleEl = this.root.querySelector('#title-overlay')!;
     this.topBarEl = this.root.querySelector('#top-bar')!;
     this.objectiveEl = this.root.querySelector('#objective-card')!;
     this.eventBannerEl = this.root.querySelector('#event-banner')!;
@@ -124,28 +122,13 @@ export class Hud {
     this.tooltipEl = this.root.querySelector('#hover-tooltip')!;
     this.toastContainer = this.root.querySelector('#toast-container')!;
     this.modalRoot = this.root.querySelector('#modal-root')!;
-
-    this.root.querySelector('#btn-start')?.addEventListener('click', () => {
-      this.dismissTitle();
-    });
-    this.root.querySelector('#btn-new-game')?.addEventListener('click', () => {
-      if (confirm('¿Empezar una partida nueva desde Tier 0? Se perderá el progreso actual.')) {
-        this.onResetSave?.();
-        this.dismissTitle();
-      }
-    });
   }
 
-  private dismissTitle(): void {
-    this.titleVisible = false;
-    this.titleEl.classList.add('fade-out');
-    setTimeout(() => this.titleEl.classList.add('hidden'), 320);
+  start(): void {
     this.topBarEl.classList.remove('hidden');
     this.objectiveEl.classList.remove('hidden');
     this.dockEl.classList.remove('hidden');
-    this.audio.unlock();
     this.audio.playTierComplete();
-    this.onStartGame?.();
     this.renderAll();
 
     if (this.sim.offlineReport) {
@@ -160,15 +143,14 @@ export class Hud {
    * Returns true when new nodes were created and need listeners.
    */
   private setHtml(el: Element, html: string): boolean {
-    if (el.matches(':active') || this.renderedHtml.get(el) === html) return false;
+    if (this.renderedHtml.get(el) === html || el.matches(':active')) return false;
     this.renderedHtml.set(el, html);
     el.innerHTML = html;
     return true;
   }
 
   presentOfflineReport(report: OfflineReport): void {
-    if (this.titleVisible) this.sim.offlineReport = report;
-    else this.showOfflineModal(report);
+    this.showOfflineModal(report);
   }
 
   setHoverInfo(info: HoverInfo | null): void {
@@ -177,7 +159,6 @@ export class Hud {
   }
 
   spawnFloatingPopup(screenX: number, screenY: number, text: string, color: string): void {
-    if (this.titleVisible) return;
     const el = document.createElement('div');
     el.className = 'floating-popup';
     el.style.left = `${screenX}px`;
@@ -280,15 +261,28 @@ export class Hud {
       </div>
     `;
     this.modalRoot.classList.remove('hidden');
+    this.tutorial.sync(true);
+    this.builder.setEnabled(false);
   }
 
   private closeModal(): void {
     this.modalRoot.classList.add('hidden');
     this.modalRoot.innerHTML = '';
+    this.builder.setEnabled(true);
+    this.syncGuide();
+  }
+
+  private syncGuide(): void {
+    const inspecting = window.innerWidth <= 570 && !this.objectiveCollapsed;
+    this.tutorial.sync(this.drawerOpen || inspecting || !this.modalRoot.classList.contains('hidden'));
+    const toggle = this.topBarEl.querySelector('#btn-guide');
+    toggle?.classList.toggle('active', this.tutorial.visible && !this.drawerOpen && !inspecting);
+    const pressed = String(this.tutorial.visible && !this.drawerOpen && !inspecting);
+    if (toggle && toggle.getAttribute('aria-pressed') !== pressed) toggle.setAttribute('aria-pressed', pressed);
   }
 
   tickSync(nowMs: number): void {
-    if (this.titleVisible) return;
+    this.tutorial.track();
     if (nowMs - this.lastUiSync < 220) return;
     this.lastUiSync = nowMs;
     this.renderTopBar();
@@ -296,13 +290,13 @@ export class Hud {
     this.renderEventBanner();
     this.renderDock();
     this.renderTooltip();
+    this.syncGuide();
     if (this.drawerOpen && (this.drawerTab === 'stats' || this.drawerTab === 'prestige')) {
       this.renderDrawerContent();
     }
   }
 
   renderAll(): void {
-    if (this.titleVisible) return;
     this.renderTopBar();
     this.renderObjective();
     this.renderEventBanner();
@@ -320,13 +314,13 @@ export class Hud {
 
     const html = `
       <div class="bar-group">
-        <span class="brand-chip">ASTRAFORGE</span>
+        <button id="btn-home" class="brand-chip" title="Guardar y volver al inicio" aria-label="Guardar y volver al inicio">${ICONS.emblem}<span>ASTRAFORGE</span></button>
         <div class="metric">
           <span class="metric-label">Créditos</span>
           <span class="metric-val amber">${Math.floor(this.sim.credits).toLocaleString('es-ES')}</span>
         </div>
         <div class="metric">
-          <span class="metric-label">Tier</span>
+          <span class="metric-label">Fase</span>
           <span class="metric-val">${this.sim.tier} / ${TIERS.length - 1}</span>
         </div>
         <div class="metric">
@@ -356,11 +350,26 @@ export class Hud {
         <button id="btn-speed" class="icon-btn ${this.sim.speedMultiplier === 2 ? 'active' : ''}" title="Velocidad (F)">${this.sim.speedMultiplier}×</button>
         <button id="btn-pause" class="icon-btn ${this.sim.paused ? 'active warn' : ''}" title="Pausa (Espacio)">${this.sim.paused ? ICONS.play : ICONS.pause}</button>
         <button id="btn-mute" class="icon-btn" title="Sonido">${this.sim.settings.muted ? ICONS.mute : ICONS.volume}</button>
+        <button id="btn-guide" class="icon-btn" title="Guía paso a paso" aria-label="Guía paso a paso">${ICONS.book}</button>
         <button id="btn-drawer" class="icon-btn ${this.drawerOpen ? 'active' : ''}" title="Panel lateral">${ICONS.panel}</button>
       </div>
     `;
     if (!this.setHtml(this.topBarEl, html)) return;
 
+    this.topBarEl.querySelector('#btn-home')?.addEventListener('click', () => {
+      if (this.onSaveNow?.()) window.location.reload();
+      else this.notify({ kind: 'warning', title: 'No se pudo guardar', message: 'Exporta tu partida desde Ajustes antes de salir.' });
+    });
+    this.topBarEl.querySelector('#btn-guide')?.addEventListener('click', () => {
+      if (this.drawerOpen || (window.innerWidth <= 570 && !this.objectiveCollapsed)) {
+        this.drawerOpen = false;
+        if (window.innerWidth <= 570) this.objectiveCollapsed = true;
+        this.renderAll();
+        if (this.tutorial.visible) return;
+      }
+      if (this.sim.beaconComplete) this.showBeaconVictoryModal();
+      else this.tutorial.toggle();
+    });
     this.topBarEl.querySelector('#btn-repair-all')?.addEventListener('click', () => {
       const n = this.sim.repairAll();
       if (n > 0) {
@@ -368,27 +377,32 @@ export class Hud {
         this.notify({ kind: 'success', title: 'Reparado', message: `${n} estructura(s) reactivadas.` });
       }
       this.renderTopBar();
+      this.syncGuide();
     });
     this.topBarEl.querySelector('#btn-speed')?.addEventListener('click', () => {
       this.sim.speedMultiplier = this.sim.speedMultiplier === 1 ? 2 : 1;
       this.audio.playClick();
       this.renderTopBar();
+      this.syncGuide();
     });
     this.topBarEl.querySelector('#btn-pause')?.addEventListener('click', () => {
       this.sim.paused = !this.sim.paused;
       this.audio.playClick();
       this.renderTopBar();
+      this.syncGuide();
     });
     this.topBarEl.querySelector('#btn-mute')?.addEventListener('click', () => {
       this.sim.settings.muted = !this.sim.settings.muted;
       this.audio.setConfig(this.sim.settings.muted, this.sim.settings.volume);
       this.renderTopBar();
+      this.syncGuide();
     });
     this.topBarEl.querySelector('#btn-drawer')?.addEventListener('click', () => {
       this.drawerOpen = !this.drawerOpen;
       this.audio.playClick();
       this.renderDrawer();
       this.renderTopBar();
+      this.syncGuide();
     });
   }
 
@@ -398,9 +412,9 @@ export class Hud {
       this.eventBannerEl.classList.add('hidden');
       return;
     }
-    this.eventBannerEl.classList.remove('hidden');
-    this.eventBannerEl.className = `event-banner ev-${ev.type}`;
-    this.eventBannerEl.innerHTML = `<strong>${ev.label}</strong><span>${Math.ceil(ev.timeLeft)} s</span>`;
+    const className = `event-banner ev-${ev.type}`;
+    if (this.eventBannerEl.className !== className) this.eventBannerEl.className = className;
+    this.setHtml(this.eventBannerEl, `<strong>${ev.label}</strong><span>${Math.ceil(ev.timeLeft)} s</span>`);
   }
 
   private renderObjective(): void {
@@ -410,13 +424,14 @@ export class Hud {
     if (this.objectiveCollapsed) {
       const collapsed = `
         <button id="btn-toggle-obj" class="obj-collapsed-btn">
-          <span>Tier ${def.tier}: ${def.name}</span>
+          <span>Fase ${def.tier} · ${def.name}</span>
           <span class="mono">${totalRate}/m</span>
         </button>`;
       if (!this.setHtml(this.objectiveEl, collapsed)) return;
       this.objectiveEl.querySelector('#btn-toggle-obj')?.addEventListener('click', () => {
         this.objectiveCollapsed = false;
         this.renderObjective();
+        this.syncGuide();
       });
       return;
     }
@@ -446,21 +461,23 @@ export class Hud {
     const html = `
       <div class="obj-head">
         <div>
-          <div class="obj-tier">Tier ${def.tier} · ${def.name}</div>
+          <div class="phase-label">${ICONS.target} Fase ${def.tier} de ${TIERS.length - 1}</div>
+          <div class="obj-tier">${def.name}</div>
           <div class="obj-sub">${def.subtitle}</div>
         </div>
         <button id="btn-toggle-obj" class="mini-close" title="Contraer">−</button>
       </div>
       <div class="obj-goals">${goalsHtml}</div>
       <div class="obj-foot">
-        <span>Flujo total: <strong class="mono">${totalRate} ítems/min</strong></span>
-        ${this.sim.beaconComplete ? '<span class="beacon-tag">Faro Completo</span>' : `<span class="reward-tag">+${def.rewardCredits} cr</span>`}
+        <span>Flujo <strong class="mono">${totalRate} ítems/min</strong></span>
+        ${this.sim.beaconComplete ? '<span class="beacon-tag">Faro Completo</span>' : `<span class="reward-tag">Premio +${def.rewardCredits} cr</span>`}
       </div>
     `;
     if (!this.setHtml(this.objectiveEl, html)) return;
     this.objectiveEl.querySelector('#btn-toggle-obj')?.addEventListener('click', () => {
       this.objectiveCollapsed = true;
       this.renderObjective();
+      this.syncGuide();
     });
   }
 
@@ -469,6 +486,15 @@ export class Hud {
   }
 
   private renderDock(): void {
+    const toolChanged = this.previousTool !== this.builder.selectedType;
+    if (toolChanged) {
+      this.previousTool = this.builder.selectedType;
+      this.category = BUILDINGS[this.previousTool].category;
+    }
+    const state = [this.category, this.sim.tier, this.sim.credits, this.builder.mode, this.builder.direction,
+      this.builder.selectedType, this.sim.history.canUndo].join('|');
+    if (this.dockState === state || this.dockEl.matches(':active')) return;
+    this.dockState = state;
     const categories: Array<{ id: BuildingCategory; label: string }> = [
       { id: 'logistics', label: 'Logística' },
       { id: 'production', label: 'Producción' },
@@ -480,10 +506,11 @@ export class Hud {
       .filter((b) => b.category === this.category)
       .sort((a, b) => a.unlockTier - b.unlockTier);
 
+    const tabIcons = { logistics: ICONS.rails, production: ICONS.factory, power: ICONS.bolt, advanced: ICONS.star };
     const tabsHtml = categories
       .map((c) => {
         const hasNew = BUILDABLE_ORDER.some((t) => BUILDINGS[t].category === c.id && BUILDINGS[t].unlockTier === this.sim.tier);
-        return `<button class="dock-tab ${this.category === c.id ? 'active' : ''}" data-cat="${c.id}">${c.label}${hasNew ? '<span class="new-pip"></span>' : ''}</button>`;
+        return `<button class="dock-tab ${this.category === c.id ? 'active' : ''}" data-cat="${c.id}" aria-pressed="${this.category === c.id}">${tabIcons[c.id]}${c.label}${hasNew ? '<span class="new-pip"></span>' : ''}</button>`;
       })
       .join('');
 
@@ -494,9 +521,9 @@ export class Hud {
         const canAfford = this.sim.credits >= b.cost;
         return `
           <button class="build-btn ${active ? 'active' : ''} ${!unlocked ? 'locked' : ''} ${!canAfford && unlocked ? 'cant-afford' : ''}" data-b="${b.type}" title="${b.name}: ${b.description}">
-            <span class="b-swatch" style="background:${b.color}"></span>
+            <span class="b-icon" style="color:${b.color}">${buildingIcon(b.type)}</span>
             <span class="b-name">${b.shortName}</span>
-            <span class="b-cost">${unlocked ? `${b.cost} cr` : `T${b.unlockTier}`}</span>
+            <span class="b-cost">${unlocked ? `${b.cost} cr` : `${ICONS.lock} Fase ${b.unlockTier}`}</span>
             ${b.hotkey && unlocked ? `<span class="b-key">${b.hotkey}</span>` : ''}
             ${b.upgradesFrom && unlocked ? `<span class="b-upg">↑</span>` : ''}
           </button>
@@ -504,10 +531,14 @@ export class Hud {
       })
       .join('');
 
+    const mode = this.builder.mode;
+    const hint = mode === 'build'
+      ? `${BUILDINGS[this.builder.selectedType].shortName} · ${headings[this.builder.direction]}`
+      : mode === 'demolish' ? 'Demolición' : mode === 'blueprint_select' ? 'Capturar plano' : 'Pegar plano';
     const html = `
-      <div class="dock-tabs">${tabsHtml}</div>
+      <div class="dock-tabs">${tabsHtml}<span class="dock-mode">${hint}</span></div>
       <div class="dock-row">
-        <div class="dock-items">${cardsHtml}</div>
+        <div class="dock-items" data-category="${this.category}">${cardsHtml}</div>
         <div class="dock-tools">
           <button id="tool-rotate" class="tool-btn" title="Rotar (R)">${ICONS.rotate}<span>R</span></button>
           <button id="tool-demolish" class="tool-btn ${this.builder.mode === 'demolish' ? 'active danger' : ''}" title="Demoler (X)">${ICONS.trash}<span>X</span></button>
@@ -516,13 +547,28 @@ export class Hud {
         </div>
       </div>
     `;
+    // The HUD replaces these buttons on selection, rotation and affordability changes.
+    const previous = this.dockEl.querySelector<HTMLElement>('.dock-items');
+    if (previous) this.dockScroll.set(previous.dataset.category as BuildingCategory, previous.scrollLeft);
     if (!this.setHtml(this.dockEl, html)) return;
+    const strip = this.dockEl.querySelector<HTMLElement>('.dock-items')!;
+    const offset = this.dockScroll.get(this.category);
+    if (offset) strip.scrollLeft = offset;
+    if (toolChanged) strip.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    strip.addEventListener('wheel', (event) => {
+      if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY || strip.scrollWidth <= strip.clientWidth) return;
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? strip.clientWidth : 1;
+      event.preventDefault();
+      strip.scrollLeft += event.deltaY * unit;
+    }, { passive: false });
 
     this.dockEl.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.category = btn.dataset.cat as BuildingCategory;
         this.audio.playClick();
         this.renderDock();
+        this.syncGuide();
       });
     });
 
@@ -534,7 +580,7 @@ export class Hud {
           this.notify({
             kind: 'info',
             title: BUILDINGS[type].name,
-            message: `Se desbloquea al alcanzar el Tier ${BUILDINGS[type].unlockTier}.`,
+            message: `Se desbloquea al alcanzar la fase ${BUILDINGS[type].unlockTier}.`,
           });
           return;
         }
@@ -559,6 +605,7 @@ export class Hud {
   }
 
   private renderDrawer(): void {
+    this.syncGuide();
     if (!this.drawerOpen) {
       this.drawerEl.classList.add('hidden');
       return;
@@ -566,7 +613,7 @@ export class Hud {
     this.drawerEl.classList.remove('hidden');
     const tabs: Array<{ id: DrawerTab; label: string }> = [
       { id: 'recipes', label: 'Recetas' },
-      { id: 'stats', label: 'Stats' },
+      { id: 'stats', label: 'Estadísticas' },
       { id: 'blueprints', label: 'Blueprints' },
       { id: 'achievements', label: 'Logros' },
       { id: 'prestige', label: 'Ascensión' },
@@ -577,7 +624,7 @@ export class Hud {
         <div class="drawer-tabs">
           ${tabs.map((t) => `<button class="dr-tab ${this.drawerTab === t.id ? 'active' : ''}" data-tab="${t.id}">${t.label}</button>`).join('')}
         </div>
-        <button id="drawer-close" class="mini-close">${ICONS.close}</button>
+        <button id="drawer-close" aria-label="Cerrar panel" class="mini-close">${ICONS.close}</button>
       </div>
       <div id="drawer-content" class="drawer-content"></div>
     `;
@@ -585,6 +632,7 @@ export class Hud {
       this.drawerOpen = false;
       this.renderDrawer();
       this.renderTopBar();
+      this.syncGuide();
     });
     this.drawerEl.querySelectorAll<HTMLButtonElement>('.dr-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -812,6 +860,8 @@ export class Hud {
         if (pending < 1) return;
         if (confirm(`¿Ascender ahora y ganar +${pending} Núcleo(s) de Éter? Se reiniciarán los edificios pero conservarás tus Blueprints.`)) {
           const gained = this.sim.ascend();
+          this.drawerOpen = false;
+          this.builder.selectBuilding('rail');
           this.audio.playTierComplete();
           this.notify({ kind: 'tier', title: '¡Ascensión completada!', message: `+${gained} Núcleos de Éter recibidos.` });
           this.renderAll();
@@ -851,7 +901,8 @@ export class Hud {
             <input type="range" id="set-vol" min="0" max="1" step="0.05" value="${this.sim.settings.volume}" />
           </label>
         </div>
-        <div class="dr-section-title" style="margin-top:16px">Guardado Local</div>
+        <button id="replay-guide" class="btn-ghost">Repasar la guía de esta fase</button>
+        <div class="dr-section-title" style="margin-top:16px">Guardado local</div>
         <div class="save-btns">
           <button id="set-save" class="btn-ghost">Guardar ahora</button>
           <button id="set-export" class="btn-ghost">Exportar JSON</button>
@@ -863,6 +914,15 @@ export class Hud {
         <button id="set-reset" class="btn-danger-sm" style="width:100%;margin-top:18px;justify-content:center">Reiniciar partida completa</button>
       `;
 
+      content.querySelector('#replay-guide')?.addEventListener('click', () => {
+        this.sim.settings.guideEnabled = true;
+        this.sim.settings.guideStep = 0;
+        this.drawerOpen = false;
+        if (window.innerWidth <= 570) this.objectiveCollapsed = true;
+        this.renderAll();
+        if (this.sim.beaconComplete) this.showBeaconVictoryModal();
+        this.onSaveNow?.();
+      });
       content.querySelector('#set-hq')?.addEventListener('change', (e) => {
         const val = (e.target as HTMLInputElement).checked;
         this.sim.settings.highQuality = val;
@@ -884,8 +944,8 @@ export class Hud {
         this.audio.setConfig(this.sim.settings.muted, val);
       });
       content.querySelector('#set-save')?.addEventListener('click', () => {
-        this.onSaveNow?.();
-        this.notify({ kind: 'success', title: 'Guardado', message: 'Partida guardada en este navegador.' });
+        if (this.onSaveNow?.()) this.notify({ kind: 'success', title: 'Guardado', message: 'Partida guardada en este navegador.' });
+        else this.notify({ kind: 'danger', title: 'No se pudo guardar', message: 'Usa Exportar JSON para conservar tu partida.' });
       });
       content.querySelector('#set-export')?.addEventListener('click', () => {
         const json = exportSaveJson(this.sim.serialize());
@@ -908,11 +968,13 @@ export class Hud {
           return;
         }
         this.onApplyImportedSave?.(parsed);
-        this.notify({ kind: 'success', title: 'Partida cargada', message: `Tier ${this.sim.tier} restaurado.` });
+        this.drawerOpen = false;
+        this.notify({ kind: 'success', title: 'Partida cargada', message: `Fase ${this.sim.tier} restaurada.` });
         this.renderAll();
       });
       content.querySelector('#set-reset')?.addEventListener('click', () => {
         if (confirm('¿Borrar todo el progreso, logros y upgrades permanentes?')) {
+          this.drawerOpen = false;
           this.onResetSave?.();
           this.renderAll();
         }
@@ -946,7 +1008,7 @@ export class Hud {
 
   private renderTooltip(): void {
     const info = this.hoverInfo;
-    if (this.titleVisible || !info || !info.cell) {
+    if (!info || !info.cell) {
       this.tooltipEl.classList.add('hidden');
       return;
     }
@@ -994,7 +1056,7 @@ export class Hud {
       return;
     }
 
-    this.tooltipEl.innerHTML = lines.join('<br>');
+    this.setHtml(this.tooltipEl, lines.join('<br>'));
     this.tooltipEl.classList.remove('hidden');
     const pad = 16;
     const x = Math.min(window.innerWidth - 220, info.clientX + pad);

@@ -54,14 +54,17 @@ export class ColorGradingPass extends ShaderPass {
           vUv = uv;
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }`,
-      // Runs after tone mapping, so it works on display-referred colour
+      // Fold the output transform into the final pass before grading display colours.
       fragmentShader: `
         uniform sampler2D tDiffuse;
         uniform vec3 lift, gamma, gain;
         uniform float saturation, contrast, vignette;
         varying vec2 vUv;
         void main() {
-          vec4 source = texture2D(tDiffuse, vUv);
+          gl_FragColor = texture2D(tDiffuse, vUv);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+          vec4 source = gl_FragColor;
           vec3 col = source.rgb * gain + lift * (1.0 - source.rgb);
           col = pow(max(col, 0.0), 1.0 / gamma);
           col = mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, saturation);

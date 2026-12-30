@@ -4,7 +4,7 @@ import * as THREE from 'three';
  * A small space "studio" baked into an environment map. PBR metals are black without
  * something to reflect, so this supplies sky, sun, planet and a few soft boxes.
  */
-export function createSpaceEnvironment(renderer: THREE.WebGLRenderer): THREE.Texture {
+export function createSpaceEnvironment(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarget {
   const scene = new THREE.Scene();
   const sky = new THREE.Mesh(
     new THREE.SphereGeometry(20, 32, 16),
@@ -50,5 +50,5 @@ export function createSpaceEnvironment(renderer: THREE.WebGLRenderer): THREE.Tex
     mesh.geometry?.dispose();
     (mesh.material as THREE.Material | undefined)?.dispose();
   });
-  return target.texture;
+  return target;
 }

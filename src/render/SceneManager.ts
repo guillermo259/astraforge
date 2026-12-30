@@ -3,7 +3,6 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type { PowerSummary } from '../core/Types.ts';
 import { ColorGradingPass } from './colorGrading.ts';
 import { NO_MIRROR_LAYER } from './DeckReflection.ts';
@@ -13,16 +12,20 @@ import { setSurfaceDetail } from './pbrTextures.ts';
 /** Centre of the four asteroids, where the sun's shadow box is aimed */
 const MAP_CENTRE = new THREE.Vector3(-0.5, 0, -5.5);
 
+const ECLIPSE_SUN = new THREE.Color(0x2d4172);
+const ECLIPSE_SKY = new THREE.Color(0x03050a);
+
 export class SceneManager {
   readonly scene = new THREE.Scene();
   readonly camera: THREE.PerspectiveCamera;
   readonly renderer: THREE.WebGLRenderer;
   readonly controls: OrbitControls;
 
-  private composer: EffectComposer;
-  private bloomPass: UnrealBloomPass;
-  private gradingPass = new ColorGradingPass();
-  private environment: THREE.Texture | null = null;
+  private composer?: EffectComposer;
+  private bloomPass?: UnrealBloomPass;
+  private gradingPass?: ColorGradingPass;
+  private environment?: THREE.WebGLRenderTarget;
+  private shadowTime = 0;
   private sunLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private rimLight: THREE.DirectionalLight;
@@ -33,11 +36,10 @@ export class SceneManager {
   private highQuality = true;
   private shakeTime = 0;
   private shakeIntensity = 0;
-  private titleSpinActive = true;
 
   private container: HTMLElement;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, highQuality = true) {
     this.container = container;
     this.scene.background = new THREE.Color(0x060a13);
     this.scene.fog = new THREE.FogExp2(0x060a13, 0.0082);
@@ -53,17 +55,11 @@ export class SceneManager {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setSize(w, h);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     container.appendChild(this.renderer.domElement);
-
-    // Image-based lighting: what the PBR metals reflect
-    this.environment = createSpaceEnvironment(this.renderer);
-    this.scene.environment = this.environment;
 
     // Controls: RIGHT drag = orbit, MIDDLE drag = pan, scroll = zoom (LEFT reserved for building!)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -75,7 +71,7 @@ export class SceneManager {
     this.controls.maxDistance = 58;
     this.controls.target.set(0, 0, -0.5);
     this.controls.mouseButtons = {
-      LEFT: THREE.MOUSE.ROTATE, // overridden to null during gameplay so left-drag builds!
+      LEFT: null as unknown as THREE.MOUSE, // left drag builds
       MIDDLE: THREE.MOUSE.PAN,
       RIGHT: THREE.MOUSE.ROTATE,
     };
@@ -117,32 +113,30 @@ export class SceneManager {
     // Floating background rock belt orbiting softly far below
     this.buildOrbitingRocks();
 
-    // Post-processing with calibrated selective bloom
-    this.composer = new EffectComposer(this.renderer);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.36, 0.42, 0.92);
-    this.composer.addPass(this.bloomPass);
-    this.composer.addPass(new OutputPass());
-    this.composer.addPass(this.gradingPass);
-
+    this.setHighQuality(highQuality);
     window.addEventListener('resize', this.onResize);
-  }
-
-  setTitleMode(active: boolean): void {
-    this.titleSpinActive = active;
-    this.controls.autoRotate = active;
-    this.controls.autoRotateSpeed = 0.55;
-    this.controls.mouseButtons.LEFT = active ? THREE.MOUSE.ROTATE : (null as unknown as THREE.MOUSE);
   }
 
   setHighQuality(enabled: boolean): void {
     this.highQuality = enabled;
-    this.renderer.setPixelRatio(enabled ? Math.min(window.devicePixelRatio || 1, 1.5) : 1);
+    document.documentElement.classList.toggle('low-quality', !enabled);
     this.renderer.shadowMap.enabled = enabled;
-    // Image-based lighting is costly per pixel, so the low preset lights with lamps only
-    this.scene.environment = enabled ? this.environment : null;
+    this.renderer.shadowMap.needsUpdate = enabled;
     setSurfaceDetail(enabled);
     this.onResize();
+    // A saved low preset should never bake an environment or allocate post-processing targets.
+    if (enabled && !this.composer) {
+      this.environment = createSpaceEnvironment(this.renderer);
+      this.composer = new EffectComposer(this.renderer);
+      this.composer.addPass(new RenderPass(this.scene, this.camera));
+      const size = this.renderer.getSize(new THREE.Vector2());
+      this.bloomPass = new UnrealBloomPass(size, 0.36, 0.42, 0.92);
+      this.composer.addPass(this.bloomPass);
+      this.bloomPass.setSize(size.x, size.y);
+      this.gradingPass = new ColorGradingPass();
+      this.composer.addPass(this.gradingPass);
+    }
+    this.scene.environment = enabled ? this.environment!.texture : null;
   }
 
   triggerShake(intensity = 0.25, duration = 0.3): void {
@@ -151,8 +145,8 @@ export class SceneManager {
   }
 
   focusPoint(x: number, z: number, distance = 16): void {
-    this.controls.target.set(x, 0, z);
     const offset = this.camera.position.clone().sub(this.controls.target);
+    this.controls.target.set(x, 0, z);
     offset.setLength(Math.max(10, Math.min(40, distance)));
     this.camera.position.copy(this.controls.target).add(offset);
   }
@@ -289,18 +283,22 @@ export class SceneManager {
     ).add(MAP_CENTRE);
 
     const ecl = power.eclipseFactor;
-    const sunColor = new THREE.Color(solarFlare ? 0xffe49e : 0xfff1dc);
-    const eclipseColor = new THREE.Color(0x2d4172);
-    this.sunLight.color.copy(sunColor).lerp(eclipseColor, ecl);
+    this.sunLight.color.setHex(solarFlare ? 0xffe49e : 0xfff1dc).lerp(ECLIPSE_SUN, ecl);
     this.sunLight.intensity = (solarFlare ? 2.8 : 2.15) * (1 - ecl * 0.76);
     this.hemiLight.intensity = (this.highQuality ? 0.74 : 1.15) - ecl * 0.34;
     this.rimLight.intensity = 0.68 + ecl * 0.35;
     this.scene.environmentIntensity = (solarFlare ? 0.75 : 0.6) * (1 - ecl * 0.6);
-    this.gradingPass.update(dt, ecl, solarFlare);
+    if (this.highQuality) {
+      this.gradingPass!.update(dt, ecl, solarFlare);
+      // The sun moves at simulation speed (12 Hz). Keep animated shadows up to 30 Hz.
+      this.shadowTime += dt;
+      if (this.shadowTime >= 1 / 30) {
+        this.renderer.shadowMap.needsUpdate = true;
+        this.shadowTime %= 1 / 30;
+      }
+    }
 
-    const skyDay = new THREE.Color(solarFlare ? 0x2e2006 : 0x060b16);
-    const skyEclipse = new THREE.Color(0x03050a);
-    (this.scene.background as THREE.Color).copy(skyDay).lerp(skyEclipse, ecl);
+    (this.scene.background as THREE.Color).setHex(solarFlare ? 0x2e2006 : 0x060b16).lerp(ECLIPSE_SKY, ecl);
     (this.scene.fog as THREE.FogExp2).color.copy(this.scene.background as THREE.Color);
 
     this.starField.rotation.y = elapsed * 0.004;
@@ -317,11 +315,7 @@ export class SceneManager {
     });
     this.rockMesh.instanceMatrix.needsUpdate = true;
 
-    if (this.titleSpinActive) {
-      this.controls.update();
-    } else {
-      this.controls.update();
-    }
+    this.controls.update(dt);
 
     if (this.shakeTime > 0) {
       this.shakeTime -= dt;
@@ -334,7 +328,7 @@ export class SceneManager {
 
   render(): void {
     if (this.highQuality) {
-      this.composer.render();
+      this.composer!.render();
     } else {
       this.renderer.render(this.scene, this.camera);
     }
@@ -345,14 +339,24 @@ export class SceneManager {
     const h = this.container.clientHeight || window.innerHeight;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    const ratio = this.highQuality ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
+    if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio);
     this.renderer.setSize(w, h);
-    this.composer.setSize(w, h);
-    this.bloomPass.setSize(w, h);
+    if (this.highQuality && this.composer) {
+      this.composer.setPixelRatio(ratio);
+      this.composer.setSize(w, h);
+      // The blur needs only CSS resolution, even on HiDPI screens.
+      this.bloomPass!.setSize(w, h);
+    }
   };
 
   dispose(): void {
     window.removeEventListener('resize', this.onResize);
     this.controls.dispose();
+    this.bloomPass?.dispose();
+    this.gradingPass?.dispose();
+    this.composer?.dispose();
+    this.environment?.dispose();
     this.renderer.dispose();
   }
 }
