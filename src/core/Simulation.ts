@@ -17,7 +17,7 @@ import { PowerNetwork } from './PowerNetwork.ts';
 import { StatsTracker } from './StatsTracker.ts';
 import { EventSystem } from './EventSystem.ts';
 import { CommandHistory } from './CommandHistory.ts';
-import { createBuiltinBlueprints, decodeBlueprint } from './Blueprint.ts';
+import { createBuiltinBlueprints, decodeBlueprint } from './Blueprints.ts';
 import { computeOfflineProgress } from './SaveSystem.ts';
 import {
   ALL_RESOURCES,

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { BUILDINGS, RESOURCES } from '../core/Recipes.ts';
 import type { Simulation } from '../core/Simulation.ts';
-import { encodeBlueprint } from '../core/Blueprint.ts';
+import { encodeBlueprint } from '../core/Blueprints.ts';
 import { dirToYaw, rotateDirCW } from '../core/Types.ts';
 import type { BlueprintEntry, Building, BuildingType, Direction, GridCell } from '../core/Types.ts';
 import type { SoundEngine } from '../audio/SoundEngine.ts';

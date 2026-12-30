@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Simulation } from '../core/Simulation.ts';
-import { encodeBlueprint, decodeBlueprint } from '../core/Blueprint.ts';
+import { encodeBlueprint, decodeBlueprint } from '../core/Blueprints.ts';
 import { computeOfflineProgress } from '../core/SaveSystem.ts';
 import { DAY_CYCLE_SECONDS, HUB_X, HUB_Z, TICK_RATE } from '../core/Recipes.ts';
 

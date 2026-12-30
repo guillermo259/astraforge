@@ -9,7 +9,7 @@ import {
   getRecipeItemsPerMin,
 } from '../core/Recipes.ts';
 import type { Simulation } from '../core/Simulation.ts';
-import { decodeBlueprint } from '../core/Blueprint.ts';
+import { decodeBlueprint } from '../core/Blueprints.ts';
 import { exportSaveJson, parseSaveJson } from '../core/SaveSystem.ts';
 import { ALL_RESOURCES } from '../core/Types.ts';
 import type {
