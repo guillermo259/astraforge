@@ -4,7 +4,7 @@
  */
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { rockMaps, withPanelDetail, withSurfaceMaps } from './pbrTextures.ts';
+import { withPanelDetail, withSurfaceMaps } from './pbrTextures.ts';
 
 export type KitModelName =
   | 'machine_generator'
@@ -140,9 +140,8 @@ function createMaterial(name: string, colors: KitColors): THREE.MeshStandardMate
     material.emissiveIntensity = name === 'crystal' ? (colors.glow ?? 0.9) : 0.3;
   }
   if (isRock) {
-    const { map, normalMap } = rockMaps();
     material.color.multiplyScalar(1.35);
-    withSurfaceMaps(material, { map, normalMap });
+    withSurfaceMaps(material, 'crystalBase');
   } else if (name !== 'crystal') {
     withPanelDetail(material);
   }

@@ -24,6 +24,15 @@ interface Template {
   moving: MovingPart[];
 }
 
+interface Placement {
+  building: Building;
+  type: BuildingType;
+  dir: Building['dir'];
+  inDir: Building['inDir'];
+  template: Template;
+  base: THREE.Matrix4;
+}
+
 type HaloKind = 'damaged' | 'low_power' | 'no_fuel' | 'blocked' | 'overclock';
 
 interface HaloStyle {
@@ -52,17 +61,21 @@ export class BuildingRenderer {
   private templates = new Map<string, Template>();
   private sharedMaterials = new Map<string, THREE.Material>();
   private variants = new Map<THREE.Material, Map<string, THREE.Material>>();
-  private spin = new Map<number, { main: number; second: number; frame: number }>();
+  private spin = new WeakMap<Building, { main: number; second: number }>();
+  private fixed: InstanceBatcher;
+  private placements: Placement[] = [];
+  private count = 0;
+  private kit = isKitActive();
+  private dirty = false;
   private haloPart: BatchPart;
   private haloMaterials = new Map<HaloKind, THREE.MeshBasicMaterial>();
-  private frame = 0;
 
-  private base = new THREE.Matrix4();
   private world = new THREE.Matrix4();
   private pose = new THREE.Object3D();
 
   constructor(parent: THREE.Object3D) {
     this.batcher = new InstanceBatcher(parent);
+    this.fixed = new InstanceBatcher(parent);
 
     const haloMesh = createBuildingMesh('rail').statusHalo;
     haloMesh.updateMatrix();
@@ -80,23 +93,39 @@ export class BuildingRenderer {
   }
 
   begin(elapsed: number): void {
-    this.frame++;
+    this.count = 0;
+    if (this.kit !== isKitActive()) {
+      this.kit = isKitActive();
+      this.placements.length = 0;
+      this.dirty = true;
+    }
     for (const [kind, material] of this.haloMaterials) material.opacity = HALO_STYLES[kind].opacity(elapsed);
     this.batcher.begin();
   }
 
   add(b: Building, dt: number, elapsed: number, power: PowerSummary): void {
-    const template = this.getTemplate(b);
-    this.base.makeRotationY(dirToYaw(b.dir)).setPosition(b.x, 0, b.z);
-
-    for (const part of template.fixed) this.batcher.add(part, this.base);
-
-    let state = this.spin.get(b.id);
-    if (!state) {
-      state = { main: 0, second: 0, frame: this.frame };
-      this.spin.set(b.id, state);
+    const index = this.count++;
+    let slot = this.placements[index];
+    if (!slot || slot.building !== b || slot.type !== b.type || slot.dir !== b.dir || slot.inDir !== b.inDir) {
+      slot = {
+        building: b, type: b.type, dir: b.dir, inDir: b.inDir,
+        template: this.getTemplate(b),
+        base: new THREE.Matrix4().makeRotationY(dirToYaw(b.dir)).setPosition(b.x, 0, b.z),
+      };
+      this.placements[index] = slot;
+      this.dirty = true;
     }
-    state.frame = this.frame;
+
+    const { template, base } = slot;
+    const halo = haloKind(b);
+    if (halo) this.batcher.add(this.haloPart, base, this.haloMaterials.get(halo)!);
+    if (!template.moving.length) return;
+
+    let state = this.spin.get(b);
+    if (!state) {
+      state = { main: 0, second: 0 };
+      this.spin.set(b, state);
+    }
 
     const running = !b.damaged && b.status === 'ok';
     if (running) {
@@ -132,21 +161,24 @@ export class BuildingRenderer {
       }
 
       pose.updateMatrix();
-      this.world.multiplyMatrices(this.base, pose.matrix);
+      this.world.multiplyMatrices(base, pose.matrix);
       for (const part of moving.parts) {
         this.batcher.add(part, this.world, look ? this.variant(part.material, look) : part.material);
       }
     }
-
-    const halo = haloKind(b);
-    if (halo) this.batcher.add(this.haloPart, this.base, this.haloMaterials.get(halo)!);
   }
 
   end(): void {
     this.batcher.end();
-    for (const [id, state] of this.spin) {
-      if (state.frame !== this.frame) this.spin.delete(id);
+    // Static bodies keep their GPU buffers until a placement or model changes.
+    if (!this.dirty && this.count === this.placements.length) return;
+    this.placements.length = this.count;
+    this.fixed.begin();
+    for (const { template, base } of this.placements) {
+      for (const part of template.fixed) this.fixed.add(part, base);
     }
+    this.fixed.end(true);
+    this.dirty = false;
   }
 
   /** Level indicators: poses the bar and returns which material variant it needs */

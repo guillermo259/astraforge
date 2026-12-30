@@ -4,7 +4,7 @@
  */
 import * as THREE from 'three';
 import type { IslandDef } from '../core/Types.ts';
-import { rockMaps, withPanelDetail, withSurfaceMaps } from './pbrTextures.ts';
+import { withPanelDetail, withSurfaceMaps } from './pbrTextures.ts';
 import { NO_MIRROR_LAYER } from './DeckReflection.ts';
 
 /** Small seeded generator, so every player sees the same rocks */
@@ -56,7 +56,7 @@ function islandMaterials(isl: IslandDef) {
     set = {
       rock: withSurfaceMaps(
         new THREE.MeshStandardMaterial({ color: new THREE.Color(isl.rockColor).multiplyScalar(1.5), metalness: 0.15 }),
-        rockMaps(),
+        'rock',
       ),
       crystal: new THREE.MeshStandardMaterial({ color: accent, emissive: accent, emissiveIntensity: 1.5, roughness: 0.15, flatShading: true }),
       post: withPanelDetail(new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.6, metalness: 0.8 })),

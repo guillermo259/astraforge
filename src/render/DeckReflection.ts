@@ -67,7 +67,7 @@ export class DeckReflection {
       return geo.translate((isl.minX + isl.maxX) / 2, -(isl.minZ + isl.maxZ) / 2, 0);
     });
     const geometry = mergeGeometries(rects);
-    this.mirror = new Reflector(geometry, { textureWidth: 512, textureHeight: 512, clipBias: 0.003, shader: SHADER });
+    this.mirror = new Reflector(geometry, { textureWidth: 512, textureHeight: 512, multisample: 0, clipBias: 0.003, shader: SHADER });
     this.mirror.rotation.x = -Math.PI / 2;
     this.mirror.position.y = 0.006;
     this.mirror.visible = this.enabled;

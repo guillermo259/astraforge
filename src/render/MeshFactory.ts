@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { BUILDINGS, RESOURCES } from '../core/Recipes.ts';
 import { createKitModel, isKitActive } from './KitModels.ts';
-import { deckMaps, rockMaps, withPanelDetail, withSurfaceMaps } from './pbrTextures.ts';
+import { withPanelDetail, withSurfaceMaps } from './pbrTextures.ts';
 import { armSpots, createRobotArm, placeArm, poseArm } from './RobotArm.ts';
 import { NO_MIRROR_LAYER } from './DeckReflection.ts';
 import type { BuildingType, IslandDef, ResourceId } from '../core/Types.ts';
@@ -73,7 +73,7 @@ export function createIslandMesh(isl: IslandDef, unlocked: boolean): THREE.Group
       metalness: 0.55,
       ...fade,
     }),
-    deckMaps(),
+    'deck',
   );
   const side = withPanelDetail(new THREE.MeshStandardMaterial({ color: new THREE.Color(isl.topColor), roughness: 0.6, metalness: 0.65, ...fade }));
   const slabGeo = new THREE.BoxGeometry(w, 0.42, d);
@@ -114,7 +114,7 @@ export function createIslandMesh(isl: IslandDef, unlocked: boolean): THREE.Group
     transparent: !unlocked,
     opacity: unlocked ? 1 : 0.16,
   });
-  const rock = new THREE.Mesh(rockGeo, withSurfaceMaps(rockMaterial, rockMaps()));
+  const rock = new THREE.Mesh(rockGeo, withSurfaceMaps(rockMaterial, 'rock'));
   rock.rotation.x = Math.PI;
   rock.layers.set(NO_MIRROR_LAYER);
   rock.position.y = -0.4 - height / 2;

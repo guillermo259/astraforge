@@ -26,27 +26,39 @@ const smooth = (t: number) => t * t * (3 - 2 * t);
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
 /** Value noise that repeats every `period` cells, so textures tile without seams */
-function noise(u: number, v: number, period: number, seed: number): number {
-  const x = u * period;
-  const y = v * period;
-  const x0 = Math.floor(x);
-  const y0 = Math.floor(y);
-  const tx = smooth(x - x0);
-  const ty = smooth(y - y0);
-  const at = (i: number, j: number) => hash((x0 + i) % period, (y0 + j) % period, seed);
-  const top = at(0, 0) + (at(1, 0) - at(0, 0)) * tx;
-  const bottom = at(0, 1) + (at(1, 1) - at(0, 1)) * tx;
-  return top + (bottom - top) * ty;
+function noiseField(period: number, seed: number) {
+  // Each lattice corner feeds many pixels. Duplicate the wrap edge once at bake time.
+  const stride = period + 1;
+  const grid = new Float64Array(stride * stride);
+  for (let y = 0; y <= period; y++) {
+    for (let x = 0; x <= period; x++) grid[y * stride + x] = hash(x % period, y % period, seed);
+  }
+  return (u: number, v: number) => {
+    const x = u * period;
+    const y = v * period;
+    const x0 = Math.floor(x);
+    const y0 = Math.floor(y);
+    const tx = smooth(x - x0);
+    const ty = smooth(y - y0);
+    const i = y0 * stride + x0;
+    const j = i + stride;
+    const top = grid[i] + (grid[i + 1] - grid[i]) * tx;
+    const bottom = grid[j] + (grid[j + 1] - grid[j]) * tx;
+    return top + (bottom - top) * ty;
+  };
 }
 
-function fbm(u: number, v: number, period: number, seed: number): number {
-  let sum = 0;
-  let amplitude = 0.5;
-  for (let octave = 0; octave < 4; octave++) {
-    sum += noise(u, v, period << octave, seed + octave) * amplitude;
-    amplitude *= 0.5;
-  }
-  return sum / 0.9375;
+function fbmField(period: number, seed: number) {
+  const fields = Array.from({ length: 4 }, (_, octave) => noiseField(period << octave, seed + octave));
+  return (u: number, v: number) => {
+    let sum = 0;
+    let amplitude = 0.5;
+    for (const field of fields) {
+      sum += field(u, v) * amplitude;
+      amplitude *= 0.5;
+    }
+    return sum / 0.9375;
+  };
 }
 
 /** 1 on a thin random scratch, 0 elsewhere */
@@ -86,17 +98,20 @@ function bake(
   sample: (x: number, y: number) => Surface,
 ): PbrMaps {
   const height = new Float32Array(size * size);
-  const albedo = new Uint8Array(size * size * 4);
+  const albedo = withAlbedo ? new Uint8Array(size * size * 4) : null;
   const rough = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const i = y * size + x;
       const s = sample(x, y);
       height[i] = s.height;
-      albedo.fill(Math.round(clamp01(s.albedo) * 255), i * 4, i * 4 + 3);
-      albedo[i * 4 + 3] = 255;
-      rough.fill(Math.round(clamp01(s.roughness) * 255), i * 4, i * 4 + 3);
-      rough[i * 4 + 3] = 255;
+      const offset = i * 4;
+      if (albedo) {
+        albedo[offset] = albedo[offset + 1] = albedo[offset + 2] = Math.round(clamp01(s.albedo) * 255);
+        albedo[offset + 3] = 255;
+      }
+      rough[offset] = rough[offset + 1] = rough[offset + 2] = Math.round(clamp01(s.roughness) * 255);
+      rough[offset + 3] = 255;
     }
   }
 
@@ -116,7 +131,7 @@ function bake(
 
   return {
     // Albedo is a detail multiplier for the material colour, so it is not sRGB-decoded
-    map: withAlbedo ? texture(albedo, size) : undefined,
+    map: albedo ? texture(albedo, size) : undefined,
     normalMap: texture(normal, size),
     roughnessMap: texture(rough, size),
   };
@@ -127,6 +142,8 @@ function createDeck(): PbrMaps {
   const size = 512;
   const plate = size / 4;
   const scratches = scratchMask(size, 140, 31);
+  const grimeAt = fbmField(6, 1);
+  const grainAt = noiseField(128, 2);
   return bake(size, 2.4, true, (x, y) => {
     const u = x / size;
     const v = y / size;
@@ -136,10 +153,10 @@ function createDeck(): PbrMaps {
     const bevel = clamp01(edge / 5);
     const rivet = clamp01(1 - Math.hypot(Math.min(px, plate - 1 - px) - 13, Math.min(py, plate - 1 - py) - 13) / 4);
     const tone = hash(Math.floor(x / plate), Math.floor(y / plate), 7) - 0.5;
-    const grime = fbm(u, v, 6, 1);
+    const grime = grimeAt(u, v);
     const scratch = scratches[y * size + x];
     return {
-      height: bevel + rivet * 0.7 + noise(u, v, 128, 2) * 0.07,
+      height: bevel + rivet * 0.7 + grainAt(u, v) * 0.07,
       albedo: (0.82 + tone * 0.14) * (0.8 + grime * 0.36) * (0.5 + bevel * 0.5) + rivet * 0.12 + scratch * 0.14,
       roughness: bevel < 1 ? 0.92 : 0.34 + grime * 0.42 + tone * 0.12 - scratch * 0.2,
     };
@@ -149,12 +166,15 @@ function createDeck(): PbrMaps {
 /** Asteroid rock */
 function createRock(): PbrMaps {
   const size = 256;
+  const lumpsAt = fbmField(4, 11);
+  const grainAt = fbmField(24, 12);
+  const crackAt = fbmField(5, 13);
   return bake(size, 9, true, (x, y) => {
     const u = x / size;
     const v = y / size;
-    const lumps = fbm(u, v, 4, 11);
-    const grain = fbm(u, v, 24, 12);
-    const crack = clamp01(1 - Math.abs(fbm(u, v, 5, 13) - 0.5) * 22);
+    const lumps = lumpsAt(u, v);
+    const grain = grainAt(u, v);
+    const crack = clamp01(1 - Math.abs(crackAt(u, v) - 0.5) * 22);
     return {
       height: lumps * 0.8 + grain * 0.25 - crack * 0.18,
       albedo: 0.45 + lumps * 0.6 + (grain - 0.5) * 0.35 - crack * 0.25,
@@ -168,6 +188,8 @@ function createPanel(): PbrMaps {
   const size = 256;
   const panel = size / 2;
   const scratches = scratchMask(size, 60, 53);
+  const wearAt = fbmField(5, 21);
+  const grainAt = noiseField(64, 22);
   return bake(size, 1.6, false, (x, y) => {
     const u = x / size;
     const v = y / size;
@@ -175,9 +197,9 @@ function createPanel(): PbrMaps {
     const py = y % panel;
     const groove = clamp01((Math.min(px, panel - 1 - px, py, panel - 1 - py) - 1) / 3);
     const bolt = clamp01(1 - Math.hypot(Math.min(px, panel - 1 - px) - 12, Math.min(py, panel - 1 - py) - 12) / 4);
-    const wear = fbm(u, v, 5, 21);
+    const wear = wearAt(u, v);
     return {
-      height: groove + bolt * 0.8 + noise(u, v, 64, 22) * 0.05,
+      height: groove + bolt * 0.8 + grainAt(u, v) * 0.05,
       albedo: 1,
       roughness: groove < 1 ? 1 : 0.55 + wear * 0.55 - scratches[y * size + x] * 0.25,
     };
@@ -199,25 +221,41 @@ export const deckMaps = (): PbrMaps => cached('deck', createDeck);
 export const rockMaps = (): PbrMaps => cached('rock', createRock);
 export const panelMaps = (): PbrMaps => cached('panel', createPanel);
 
-type SurfaceMaps = Partial<PbrMaps>;
+const surfaces = {
+  deck: deckMaps,
+  panel: panelMaps,
+  rock: rockMaps,
+  crystalBase: () => {
+    const { map, normalMap } = rockMaps();
+    return { map, normalMap };
+  },
+};
+type SurfaceKind = keyof typeof surfaces;
 
 // Kept outside userData: Material.clone() would serialise textures stored there
-const attached = new WeakMap<THREE.MeshStandardMaterial, SurfaceMaps>();
+const attached = new WeakMap<THREE.MeshStandardMaterial, SurfaceKind>();
 const registry = new Set<WeakRef<THREE.MeshStandardMaterial>>();
+const cleanup = new FinalizationRegistry<WeakRef<THREE.MeshStandardMaterial>>(ref => registry.delete(ref));
 let detailEnabled = true;
 
+export function surfaceKind(material: THREE.MeshStandardMaterial) {
+  return attached.get(material);
+}
+
 function apply(material: THREE.MeshStandardMaterial): void {
-  const maps = attached.get(material)!;
-  material.map = (detailEnabled ? maps.map : null) ?? null;
-  material.normalMap = (detailEnabled ? maps.normalMap : null) ?? null;
-  material.roughnessMap = (detailEnabled ? maps.roughnessMap : null) ?? null;
+  const maps: Partial<PbrMaps> | null = detailEnabled ? surfaces[attached.get(material)!]() : null;
+  material.map = maps?.map ?? null;
+  material.normalMap = maps?.normalMap ?? null;
+  material.roughnessMap = maps?.roughnessMap ?? null;
   material.needsUpdate = true;
 }
 
 /** Gives a material surface maps that the low preset can strip again */
-export function withSurfaceMaps<T extends THREE.MeshStandardMaterial>(material: T, maps: SurfaceMaps): T {
-  attached.set(material, maps);
-  registry.add(new WeakRef(material));
+export function withSurfaceMaps<T extends THREE.MeshStandardMaterial>(material: T, kind: SurfaceKind): T {
+  attached.set(material, kind);
+  const ref = new WeakRef(material);
+  registry.add(ref);
+  cleanup.register(material, ref);
   apply(material);
   return material;
 }
@@ -234,7 +272,6 @@ export function setSurfaceDetail(enabled: boolean): void {
 
 /** Adds the hull detail to a painted material */
 export function withPanelDetail<T extends THREE.MeshStandardMaterial>(material: T): T {
-  const { normalMap, roughnessMap } = panelMaps();
   material.normalScale.set(0.55, 0.55);
-  return withSurfaceMaps(material, { normalMap, roughnessMap });
+  return withSurfaceMaps(material, 'panel');
 }

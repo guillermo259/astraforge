@@ -1,7 +1,8 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { BUILDINGS, HUB_X, HUB_Z, ISLANDS, RESOURCES } from '../core/Recipes.ts';
 import type { Simulation } from '../core/Simulation.ts';
-import type { Building, IslandId } from '../core/Types.ts';
+import type { Building, GridCell, IslandId, PowerSummary, ResourceId } from '../core/Types.ts';
 import { createIslandDecor, disposeDecor } from './AsteroidDecor.ts';
 import { BuildingRenderer } from './BuildingRenderer.ts';
 import { DeckReflection } from './DeckReflection.ts';
@@ -34,13 +35,15 @@ export class BuildingSync {
   private islandUnlockedCache = new Map<IslandId, boolean>();
   private buildings: BuildingRenderer;
   private hub: BuildingMeshRefs;
-  private tempDepositMeshes = new Map<string, THREE.Group>();
+  private tempDepositMeshes = new Map<GridCell, THREE.Group>();
   private droneMeshes = new Map<number, THREE.Group>();
   private warningRings = new Map<number, THREE.Mesh>();
   private impactRings = new Map<number, THREE.Mesh>();
   private hubPulses: Array<{ mesh: THREE.Mesh; age: number }> = [];
-  private linkRebuildCounter = 0;
-  private linkSignature = '';
+  private lastRelayLinks?: PowerSummary['relayLinks'];
+  private lastBridgeRevision = -1;
+  private bridgeSignature = '';
+  private aliveDrones = new Set<number>();
   private kitActive = isKitActive();
   private pulseGeometry = new THREE.RingGeometry(0.45, 0.62, 24);
 
@@ -95,22 +98,28 @@ export class BuildingSync {
     this.volumetrics.setEnabled(high);
   }
 
-  /** Deposits never change, so they are baked into one mesh per look */
+  /** Bake one model per resource and share its vertices across all deposits. */
   private rebuildStaticDeposits(): void {
     disposeObject(this.depositsGroup);
     this.depositsGroup.clear();
-    const source = new THREE.Group();
+    const deposits = new Map<ResourceId, GridCell[]>();
     for (const cell of this.sim.grid.cells.values()) {
-      if (cell.deposit) {
-        const m = createDepositMesh(cell.deposit, false);
-        m.position.set(cell.x, 0, cell.z);
-        source.add(m);
+      if (!cell.deposit) continue;
+      let cells = deposits.get(cell.deposit);
+      if (!cells) {
+        cells = [];
+        deposits.set(cell.deposit, cells);
       }
+      cells.push(cell);
     }
-    for (const part of mergeByMaterial(source)) {
-      const mesh = new THREE.Mesh(part.geometry, part.material);
-      mesh.castShadow = part.castShadow;
-      this.depositsGroup.add(mesh);
+    const matrix = new THREE.Matrix4();
+    for (const [resource, cells] of deposits) {
+      for (const part of mergeByMaterial(createDepositMesh(resource))) {
+        const mesh = new THREE.InstancedMesh(part.geometry, part.material, cells.length);
+        mesh.castShadow = part.castShadow;
+        cells.forEach((cell, i) => mesh.setMatrixAt(i, matrix.makeTranslation(cell.x, 0, cell.z)));
+        this.depositsGroup.add(mesh);
+      }
     }
   }
 
@@ -154,24 +163,20 @@ export class BuildingSync {
     }
 
     // 2. Sync temporary passing asteroid deposits
-    const activeTemp = new Set<string>();
-    for (const cell of this.sim.grid.cells.values()) {
-      if (cell.tempDeposit) {
-        const k = `${cell.x},${cell.z}`;
-        activeTemp.add(k);
-        if (!this.tempDepositMeshes.has(k)) {
-          const m = createDepositMesh(cell.tempDeposit, true);
-          m.position.set(cell.x, 0, cell.z);
-          this.tempDepositsGroup.add(m);
-          this.tempDepositMeshes.set(k, m);
-        }
+    const activeTemp = this.sim.grid.tempDeposits;
+    for (const cell of activeTemp) {
+      if (!this.tempDepositMeshes.has(cell)) {
+        const m = createDepositMesh(cell.tempDeposit!, true);
+        m.position.set(cell.x, 0, cell.z);
+        this.tempDepositsGroup.add(m);
+        this.tempDepositMeshes.set(cell, m);
       }
     }
-    for (const [k, m] of this.tempDepositMeshes) {
-      if (!activeTemp.has(k)) {
+    for (const [cell, m] of this.tempDepositMeshes) {
+      if (!activeTemp.has(cell)) {
         this.tempDepositsGroup.remove(m);
         disposeObject(m);
-        this.tempDepositMeshes.delete(k);
+        this.tempDepositMeshes.delete(cell);
       }
     }
 
@@ -184,16 +189,23 @@ export class BuildingSync {
     }
     this.buildings.end();
     this.rigs.update(allBuildings, dt);
-    this.syncVolumetrics(allBuildings, elapsed);
+    if (this.highQuality) this.syncVolumetrics(allBuildings, elapsed);
 
-    // 4. Rebuild bridge beams & relay energy arcs periodically
-    this.linkRebuildCounter++;
-    if (this.linkRebuildCounter % 15 === 0) {
-      this.rebuildLinks(allBuildings);
+    // 4. Rebuild beams only after edits, damage or repairs.
+    if (this.lastBridgeRevision !== this.sim.bridgeRevision || this.lastRelayLinks !== this.sim.powerSummary.relayLinks) {
+      this.lastBridgeRevision = this.sim.bridgeRevision;
+      const bridges = allBuildings.filter(b => b.type === 'bridge' && b.bridgeTarget);
+      const signature = bridges.map(b => `${b.x},${b.z}>${b.bridgeTarget!.x},${b.bridgeTarget!.z}`).join('|');
+      if (signature !== this.bridgeSignature || this.lastRelayLinks !== this.sim.powerSummary.relayLinks) {
+        this.bridgeSignature = signature;
+        this.lastRelayLinks = this.sim.powerSummary.relayLinks;
+        this.rebuildLinks(bridges);
+      }
     }
 
     // 5. Sync flying drones
-    const aliveDrones = new Set<number>();
+    const aliveDrones = this.aliveDrones;
+    aliveDrones.clear();
     for (const d of this.sim.drones) {
       aliveDrones.add(d.id);
       let dm = this.droneMeshes.get(d.id);
@@ -218,7 +230,9 @@ export class BuildingSync {
     }
 
     // 6. Sync meteor warning rings & impact bursts
-    this.syncMeteorFX(elapsed);
+    if (this.sim.events.warnings.length || this.warningRings.size || this.sim.events.impacts.length || this.impactRings.size) {
+      this.syncMeteorFX(elapsed);
+    }
 
     // 7. Update Hub delivery pulses
     for (let i = this.hubPulses.length - 1; i >= 0; i--) {
@@ -270,46 +284,47 @@ export class BuildingSync {
     }
   }
 
-  private rebuildLinks(allBuildings: ReturnType<Simulation['grid']['getAllBuildings']>): void {
-    // Only rebuild the tube geometry when a bridge or relay actually changed
-    const bridges = allBuildings.filter((b) => b.type === 'bridge' && b.bridgeTarget);
-    const signature = JSON.stringify([
-      bridges.map((b) => [b.x, b.z, b.bridgeTarget]),
-      this.sim.powerSummary.relayLinks,
-    ]);
-    if (signature === this.linkSignature) return;
-    this.linkSignature = signature;
-
+  private rebuildLinks(bridges: readonly Building[]): void {
     disposeObject(this.linksGroup);
     this.linksGroup.clear();
 
     // Bridge magnetic tubes spanning gaps/islands
-    for (const b of allBuildings) {
-      if (b.type === 'bridge' && b.bridgeTarget) {
+    if (bridges.length) {
+      const tubes = bridges.map(b => {
         const p1 = new THREE.Vector3(b.x, 0.32, b.z);
-        const p2 = new THREE.Vector3(b.bridgeTarget.x, 0.32, b.bridgeTarget.z);
+        const p2 = new THREE.Vector3(b.bridgeTarget!.x, 0.32, b.bridgeTarget!.z);
         const mid = p1.clone().lerp(p2, 0.5);
         mid.y += 0.42;
-        const curve = new THREE.QuadraticBezierCurve3(p1, mid, p2);
-        const tube = new THREE.Mesh(
-          new THREE.TubeGeometry(curve, 12, 0.08, 6, false),
-          new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.45 }),
-        );
-        this.linksGroup.add(tube);
-      }
+        return new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(p1, mid, p2), 12, 0.08, 6, false);
+      });
+      this.linksGroup.add(new THREE.Mesh(
+        tubes.length === 1 ? tubes[0] : mergeGeometries(tubes),
+        new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.45 }),
+      ));
     }
 
-    // Relay energy arcs connecting islands
-    for (const link of this.sim.powerSummary.relayLinks) {
-      const p1 = new THREE.Vector3(link.x1, 1.44, link.z1);
-      const p2 = new THREE.Vector3(link.x2, 1.44, link.z2);
-      const mid = p1.clone().lerp(p2, 0.5);
-      mid.y += 1.4;
-      const curve = new THREE.QuadraticBezierCurve3(p1, mid, p2);
-      const pts = curve.getPoints(20);
-      const geo = new THREE.BufferGeometry().setFromPoints(pts);
-      const line = new THREE.Line(
-        geo,
+    // All arcs share one material and one draw call.
+    const links = this.sim.powerSummary.relayLinks;
+    if (links.length) {
+      const steps = 20;
+      const positions = new THREE.BufferAttribute(new Float32Array(links.length * steps * 6), 3);
+      const curve = new THREE.QuadraticBezierCurve3();
+      const point = new THREE.Vector3();
+      let index = 0;
+      for (const link of links) {
+        curve.v0.set(link.x1, 1.44, link.z1);
+        curve.v2.set(link.x2, 1.44, link.z2);
+        curve.v1.lerpVectors(curve.v0, curve.v2, 0.5);
+        curve.v1.y += 1.4;
+        point.copy(curve.v0);
+        for (let i = 1; i <= steps; i++) {
+          positions.setXYZ(index++, point.x, point.y, point.z);
+          curve.getPoint(i / steps, point);
+          positions.setXYZ(index++, point.x, point.y, point.z);
+        }
+      }
+      const line = new THREE.LineSegments(
+        new THREE.BufferGeometry().setAttribute('position', positions),
         new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.55 }),
       );
       this.linksGroup.add(line);

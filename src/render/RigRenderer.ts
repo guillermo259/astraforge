@@ -32,8 +32,7 @@ export class RigRenderer {
     this.frame++;
     const kit = isKitActive();
     for (const b of buildings) {
-      const spots = armSpots(b.type, kit);
-      if (spots.length === 0) continue;
+      if (b.type !== 'assembler' && b.type !== 'starforge') continue;
 
       const key = `${b.type}:${kit}`;
       let rig = this.rigs.get(b.id);
@@ -44,7 +43,7 @@ export class RigRenderer {
       if (!rig) {
         const accent = new THREE.Color(BUILDINGS[b.type].color).getHex();
         const group = new THREE.Group();
-        const arms = spots.map((spot) => {
+        const arms = armSpots(b.type, kit).map((spot) => {
           const arm = createRobotArm(accent);
           placeArm(arm, spot);
           group.add(arm.mesh);

@@ -50,11 +50,20 @@ export class InstanceBatcher {
     batch.mesh.setMatrixAt(batch.count++, matrix);
   }
 
-  end(): void {
+  end(staticBounds = false): void {
     for (const batch of this.all) {
       batch.mesh.count = batch.count;
       batch.mesh.visible = batch.count > 0;
-      if (batch.count > 0) batch.mesh.instanceMatrix.needsUpdate = true;
+      if (batch.count > 0) {
+        if (staticBounds) {
+          batch.mesh.computeBoundingSphere();
+          batch.mesh.frustumCulled = true;
+        }
+        const attr = batch.mesh.instanceMatrix;
+        attr.clearUpdateRanges();
+        attr.addUpdateRange(0, batch.count * attr.itemSize);
+        attr.needsUpdate = true;
+      }
     }
   }
 

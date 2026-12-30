@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { surfaceKind } from './pbrTextures.ts';
 import type { BatchPart } from './InstanceBatcher.ts';
 
 /** Materials that look identical get one shared instance, keyed by this */
@@ -19,6 +20,7 @@ function materialSignature(material: THREE.Material): string {
     m.side,
     m.depthWrite,
     m.toneMapped,
+    surfaceKind(m), // distinguish materials even when surface detail is disabled
     m.map?.uuid,
     m.normalMap?.uuid,
     m.roughnessMap?.uuid,
@@ -74,6 +76,7 @@ export function mergeByMaterial(
 export function disposeObject(root: THREE.Object3D): void {
   root.traverse((child) => {
     const mesh = child as THREE.Mesh;
+    if ((mesh as THREE.InstancedMesh).isInstancedMesh) (mesh as THREE.InstancedMesh).dispose();
     mesh.geometry?.dispose();
     const material = mesh.material;
     if (Array.isArray(material)) material.forEach((m) => m.dispose());

@@ -12,6 +12,7 @@ export class ItemRenderer {
   private pools = new Map<ResourceId, THREE.InstancedMesh>();
   private counts = new Map<ResourceId, number>();
   private dummy = new THREE.Object3D();
+  private offset = new THREE.Vector2();
 
   constructor(scene: THREE.Scene) {
     for (const res of ALL_RESOURCES) {
@@ -19,6 +20,7 @@ export class ItemRenderer {
       const mat = createResourceMaterial(res);
       const mesh = new THREE.InstancedMesh(geo, mat, MAX_INSTANCES_PER_TYPE);
       mesh.count = 0;
+      mesh.visible = false;
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.castShadow = false;
       mesh.frustumCulled = false;
@@ -28,24 +30,24 @@ export class ItemRenderer {
     }
   }
 
-  private slotOffset(b: Building, slot: number): [number, number] {
+  private slotOffset(b: Building, slot: number): THREE.Vector2 {
     if (b.type === 'rail' || b.type === 'rail_mk2') {
       const curve = railCurve(b.dir, b.inDir);
       if (curve === 0) {
         const dist = slot === 0 ? -0.24 : 0.24;
-        return [DIR_DX[b.dir] * dist, DIR_DZ[b.dir] * dist];
+        return this.offset.set(DIR_DX[b.dir] * dist, DIR_DZ[b.dir] * dist);
       }
       // Point on the quarter circle that joins the side edge to the front edge
       const angle = (slot === 0 ? 0.26 : 0.74) * (Math.PI / 2);
       const side = curve * 0.5 * (1 - Math.sin(angle));
       const front = 0.5 * (1 - Math.cos(angle));
       const sideDir = rotateDirCCW(b.dir);
-      return [
+      return this.offset.set(
         DIR_DX[sideDir] * side + DIR_DX[b.dir] * front,
         DIR_DZ[sideDir] * side + DIR_DZ[b.dir] * front,
-      ];
+      );
     }
-    return [0, 0];
+    return this.offset.set(0, 0);
   }
 
   update(sim: Simulation, alpha: number, elapsed: number): void {
@@ -67,15 +69,15 @@ export class ItemRenderer {
         const idx = this.counts.get(it.type)!;
         if (idx >= MAX_INSTANCES_PER_TYPE) continue;
 
-        const [curOx, curOz] = this.slotOffset(b, it.slot);
-        let x = b.x + curOx;
-        let z = b.z + curOz;
+        const current = this.slotOffset(b, it.slot);
+        let x = b.x + current.x;
+        let z = b.z + current.y;
 
         if (Math.floor(it.movedTick / BELT_SUBSTEPS) === sim.simTick) {
           const prevB = sim.grid.getCell(it.prevX, it.prevZ)?.building;
-          const [prevOx, prevOz] = prevB ? this.slotOffset(prevB, it.prevSlot) : [0, 0];
-          const px = it.prevX + prevOx;
-          const pz = it.prevZ + prevOz;
+          const previous = prevB ? this.slotOffset(prevB, it.prevSlot) : this.offset.set(0, 0);
+          const px = it.prevX + previous.x;
+          const pz = it.prevZ + previous.y;
           x = px + (x - px) * smoothAlpha;
           z = pz + (z - pz) * smoothAlpha;
         }
@@ -99,7 +101,13 @@ export class ItemRenderer {
       const pool = this.pools.get(res)!;
       const c = this.counts.get(res)!;
       pool.count = c;
-      if (c > 0) pool.instanceMatrix.needsUpdate = true;
+      pool.visible = c > 0;
+      if (c > 0) {
+        const attr = pool.instanceMatrix;
+        attr.clearUpdateRanges();
+        attr.addUpdateRange(0, c * attr.itemSize);
+        attr.needsUpdate = true;
+      }
     }
   }
 }
