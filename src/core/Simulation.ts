@@ -460,7 +460,9 @@ export class Simulation {
   rotateBuilding(x: number, z: number): boolean {
     const b = this.grid.getCell(x, z)?.building;
     if (!b || b.type === 'hub') return false;
+    const prev = { type: b.type, dir: b.dir, filterResource: b.filterResource, invested: b.invested };
     b.dir = rotateDirCW(b.dir);
+    this.history.record({ x, z, prev, next: { type: b.type, dir: b.dir, filterResource: b.filterResource } });
     this.recomputeNeighborCurves(x, z);
     this.recomputeBridges();
     return true;
@@ -477,6 +479,14 @@ export class Simulation {
       } else {
         const cell = this.grid.getCell(entry.x, entry.z);
         const cur = cell?.building;
+        if (cur && cur.type === entry.prev.type) {
+          // A rotation: turn it back in place so items and stored contents survive
+          cur.dir = entry.prev.dir;
+          this.recomputeNeighborCurves(entry.x, entry.z);
+          this.recomputeBridges();
+          applied++;
+          continue;
+        }
         if (cur && BUILDINGS[cur.type].upgradesFrom === entry.prev.type) {
           // Revert an upgrade in place so items on it survive
           this.credits += cur.invested - entry.prev.invested;

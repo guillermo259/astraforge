@@ -325,4 +325,16 @@ describe('Astraforge Simulation', () => {
     expect(sim.beaconStage).toBe(4);
     expect(sim.ascend()).toBeGreaterThan(0);
   });
+
+  it('undoes a rotation in place without losing stored items', () => {
+    const sim = fullSim();
+    sim.placeBuilding(2, 2, 'silo', 1);
+    sim.tryAcceptItem(at(sim, 2, 2), 'iron', 1, 2, 1);
+    expect(sim.rotateBuilding(2, 2)).toBe(true);
+    expect(at(sim, 2, 2).dir).toBe(0);
+    expect(sim.undo()).toBe(1);
+    expect(at(sim, 2, 2).dir).toBe(1);
+    expect(at(sim, 2, 2).siloCount).toBe(1);
+  });
 });
+
