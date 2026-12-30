@@ -6,6 +6,7 @@ import { dirToYaw, rotateDirCW } from '../core/Types.ts';
 import type { BlueprintEntry, Building, BuildingType, Direction, GridCell } from '../core/Types.ts';
 import type { SoundEngine } from '../audio/SoundEngine.ts';
 import { createBuildingMesh } from '../render/MeshFactory.ts';
+import { disposeObject } from '../render/geometryBatching.ts';
 
 export type BuilderMode = 'build' | 'demolish' | 'blueprint_select' | 'blueprint_paste';
 
@@ -138,9 +139,11 @@ export class Builder {
   startPasteBlueprint(entries: BlueprintEntry[]): void {
     this.pasteEntries = entries;
     this.mode = 'blueprint_paste';
+    disposeObject(this.pasteGroup);
     this.pasteGroup.clear();
     for (const e of entries) {
       const refs = createBuildingMesh(e.type);
+      refs.statusHalo.visible = false;
       refs.group.position.set(e.dx, 0, e.dz);
       refs.group.rotation.y = dirToYaw(e.dir);
       this.tintObject(refs.group, 0x38bdf8, 0.55);
@@ -223,9 +226,11 @@ export class Builder {
   private rebuildGhost(): void {
     if (this.previewMesh) {
       this.ghostGroup.remove(this.previewMesh);
+      disposeObject(this.previewMesh);
       this.previewMesh = null;
     }
     const refs = createBuildingMesh(this.selectedType);
+    refs.statusHalo.visible = false;
     this.previewMesh = refs.group;
     this.previewType = this.selectedType;
     this.ghostGroup.add(refs.group);

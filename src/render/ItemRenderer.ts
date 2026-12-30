@@ -5,7 +5,8 @@ import { ALL_RESOURCES, DIR_DX, DIR_DZ, railCurve, rotateDirCCW } from '../core/
 import type { Building, ResourceId } from '../core/Types.ts';
 import { createResourceGeometry, createResourceMaterial } from './MeshFactory.ts';
 
-const MAX_INSTANCES_PER_TYPE = 512;
+// Every cell holding two items of the same type
+const MAX_INSTANCES_PER_TYPE = 640;
 
 export class ItemRenderer {
   private pools = new Map<ResourceId, THREE.InstancedMesh>();

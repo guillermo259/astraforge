@@ -748,12 +748,26 @@ export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): B
   return refs;
 }
 
+let droneParts: { body: THREE.BufferGeometry; cargo: THREE.BufferGeometry; hull: THREE.Material } | null = null;
+const droneCargoMaterials = new Map<number, THREE.Material>();
+
+/** Drones come and go constantly, so their GPU resources are shared and never freed */
 export function createDroneMesh(colorHex: number): THREE.Group {
+  droneParts ??= {
+    body: new THREE.OctahedronGeometry(0.14, 0),
+    cargo: new THREE.BoxGeometry(0.16, 0.12, 0.16),
+    hull: stdMat(0xe2e8f0, 0.3, 0.7),
+  };
+  let cargoMaterial = droneCargoMaterials.get(colorHex);
+  if (!cargoMaterial) {
+    cargoMaterial = emissiveMat(colorHex, 1.55);
+    droneCargoMaterials.set(colorHex, cargoMaterial);
+  }
   const g = new THREE.Group();
-  const body = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), stdMat(0xe2e8f0, 0.3, 0.7));
+  const body = new THREE.Mesh(droneParts.body, droneParts.hull);
   body.scale.set(1.2, 0.65, 1.2);
   g.add(body);
-  const cargo = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.12, 0.16), emissiveMat(colorHex, 1.55));
+  const cargo = new THREE.Mesh(droneParts.cargo, cargoMaterial);
   cargo.position.y = -0.14;
   g.add(cargo);
   return g;
