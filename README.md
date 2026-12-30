@@ -22,7 +22,7 @@ Clic izq. / arrastrar	Construir / trazar rieles con auto-curvas / mejorar Mk.I �
 Clic der. arrastrar	Orbitar cámara (clic corto borra estructura bajo cursor)
 Clic medio / WASD / Flechas	Panear cámara
 Rueda	Zoom
-R	Rotar vista previa o blueprint
+R	Girar la pieza bajo el cursor, la vista previa o el blueprint
 Q	Pipeta (copiar estructura bajo cursor)
 E / clic en Filtro	Cambiar recurso filtrado
 X	Modo demolición (100% de reembolso)

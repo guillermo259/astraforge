@@ -35,6 +35,7 @@ export class Builder {
   private previewMesh: THREE.Group | null = null;
   private previewType: BuildingType | null = null;
   private previewKit = false;
+  private pointerOverCanvas = false;
   private pasteGroup = new THREE.Group();
   private selectionBoxMesh: THREE.Mesh;
   private tileHighlight: THREE.Mesh;
@@ -157,8 +158,8 @@ export class Builder {
   }
 
   rotate(): void {
-    this.direction = rotateDirCW(this.direction);
     if (this.mode === 'blueprint_paste' && this.pasteEntries) {
+      this.direction = rotateDirCW(this.direction);
       this.pasteEntries = this.pasteEntries.map((e) => ({
         dx: -e.dz,
         dz: e.dx,
@@ -167,14 +168,62 @@ export class Builder {
         filterResource: e.filterResource,
       }));
       this.startPasteBlueprint(this.pasteEntries);
-    } else if (this.hoveredCell && this.mode === 'build' && !this.isLeftDown) {
-      const existing = this.sim.grid.getCell(this.hoveredCell.x, this.hoveredCell.z)?.building;
-      if (existing && existing.type !== 'hub' && !this.previewType) {
-        this.sim.rotateBuilding(this.hoveredCell.x, this.hoveredCell.z);
+    } else {
+      const placed = this.buildingUnderPointer();
+      if (placed) {
+        this.sim.rotateBuilding(placed.x, placed.z);
+        this.direction = placed.dir;
+      } else {
+        this.direction = rotateDirCW(this.direction);
       }
     }
+    this.refreshPreview();
     this.audio.playRotate();
     this.onStateChange?.();
+  }
+
+  /** The piece R should turn: the one the pointer rests on, while not dragging */
+  private buildingUnderPointer(): Building | null {
+    if (this.mode !== 'build' || this.isLeftDown || !this.pointerOverCanvas || !this.hoveredCell) return null;
+    const b = this.sim.grid.getCell(this.hoveredCell.x, this.hoveredCell.z)?.building;
+    return b && b.type !== 'hub' ? b : null;
+  }
+
+  /**
+   * Redraws the build preview for the hovered cell. Runs every frame so that rotating,
+   * placing, undoing or earning credits shows without having to move the mouse.
+   */
+  refreshPreview(): ReturnType<Simulation['canPlace']> | null {
+    if (!this.enabled || this.mode !== 'build' || !this.hoveredCell) return null;
+    if (this.previewType !== this.selectedType || this.previewKit !== isKitActive()) this.rebuildGhost();
+
+    const { x, z } = this.hoveredCell;
+    const cell = this.sim.grid.getCell(x, z);
+    const check = this.sim.canPlace(x, z, this.selectedType);
+    const highlightColor = check.upgrade
+      ? 0xa78bfa
+      : check.ok
+        ? this.selectedType === 'solar' && cell?.isEdge
+          ? 0xfbbf24
+          : 0x38bdf8
+        : 0xef4444;
+    (this.tileHighlight.material as THREE.MeshBasicMaterial).color.setHex(highlightColor);
+
+    // Drawn over an existing piece the preview would hide it, unless it upgrades it
+    this.ghostGroup.visible = !cell?.building || Boolean(check.upgrade);
+    this.ghostGroup.position.set(x, 0, z);
+    this.ghostGroup.rotation.y = dirToYaw(this.direction);
+
+    this.previewMesh?.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mat = (child as THREE.Mesh).material as THREE.MeshStandardMaterial;
+        if (mat && 'transparent' in mat) {
+          mat.transparent = true;
+          mat.opacity = check.ok ? 0.58 : 0.28;
+        }
+      }
+    });
+    return check;
   }
 
   updatePan(dt: number, panFn: (dx: number, dz: number) => void): void {
@@ -208,6 +257,7 @@ export class Builder {
   };
 
   private onPointerLeave = (): void => {
+    this.pointerOverCanvas = false;
     this.onHover?.(null);
   };
 
@@ -265,6 +315,7 @@ export class Builder {
 
   private onPointerMove = (e: PointerEvent): void => {
     if (!this.enabled) return;
+    this.pointerOverCanvas = true;
     const coord = this.raycastCell(e.clientX, e.clientY);
     this.hoveredCell = coord;
 
@@ -302,35 +353,7 @@ export class Builder {
       this.pasteGroup.position.set(coord.x, 0, coord.z);
       (this.tileHighlight.material as THREE.MeshBasicMaterial).color.setHex(0x38bdf8);
     } else {
-      // Build mode preview
-      if (this.previewType !== this.selectedType || this.previewKit !== isKitActive()) this.rebuildGhost();
-      const check = this.sim.canPlace(coord.x, coord.z, this.selectedType);
-      const highlightColor = check.upgrade
-        ? 0xa78bfa
-        : check.ok
-          ? this.selectedType === 'solar' && cell?.isEdge
-            ? 0xfbbf24
-            : 0x38bdf8
-          : 0xef4444;
-      (this.tileHighlight.material as THREE.MeshBasicMaterial).color.setHex(highlightColor);
-
-      this.ghostGroup.visible = true;
-      this.ghostGroup.position.set(coord.x, 0, coord.z);
-      this.ghostGroup.rotation.y = dirToYaw(this.direction);
-
-      if (this.previewMesh) {
-        this.previewMesh.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh) {
-            const m = child as THREE.Mesh;
-            const mat = m.material as THREE.MeshStandardMaterial;
-            if (mat && 'transparent' in mat) {
-              mat.transparent = true;
-              mat.opacity = check.ok ? 0.58 : 0.28;
-            }
-          }
-        });
-      }
-
+      const check = this.refreshPreview()!;
       this.onHover?.({
         cell,
         building: existing,
@@ -559,7 +582,8 @@ export class Builder {
 
     switch (e.code) {
       case 'KeyR':
-        this.rotate();
+        // Ctrl/Cmd+R reloads the page and must not turn anything
+        if (!e.ctrlKey && !e.metaKey) this.rotate();
         break;
       case 'KeyX':
         this.setMode(this.mode === 'demolish' ? 'build' : 'demolish');

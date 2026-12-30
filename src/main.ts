@@ -171,6 +171,7 @@ function animate(now: number): void {
   const alpha = sim.paused ? 1 : Math.min(1, accumulator / TICK_DT);
 
   builder.updatePan(rawDt, (dx, dz) => sceneMgr.panBy(dx, dz));
+  builder.refreshPreview();
   sceneMgr.updateAtmosphere(rawDt, elapsed, sim.powerSummary, sim.events.isSolarFlare);
   buildingSync.sync(rawDt, elapsed);
   itemRenderer.update(sim, alpha, elapsed);
