@@ -167,7 +167,7 @@ export class EventSystem {
     });
   }
 
-  private findProtectingShield(buildings: Building[], x: number, z: number): Building | null {
+  private findProtectingShield(buildings: readonly Building[], x: number, z: number): Building | null {
     for (const b of buildings) {
       if (b.type === 'shield' && !b.damaged && b.efficiency > 0.25) {
         if (Math.hypot(b.x - x, b.z - z) <= SHIELD_RADIUS) {

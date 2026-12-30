@@ -3,9 +3,65 @@ import type { Building, GridCell, PowerSummary } from './Types.ts';
 
 export class PowerNetwork {
   batteryStored = 0;
+  private layout: readonly Building[] | null = null;
+  private emitters: { building: Building; damaged: boolean }[] = [];
+  private activeRelays: Building[] = [];
+  private links: PowerSummary['relayLinks'] = [];
+
+  private connect(buildings: readonly Building[]): void {
+    this.layout = buildings;
+    this.emitters = [];
+    // Gather relays & overclockers
+    const relays: Building[] = [];
+    const overclockers: Building[] = [];
+    for (const b of buildings) {
+      b.relayBoost = false;
+      b.overclockBoost = false;
+      if (b.type !== 'relay' && b.type !== 'overclocker') continue;
+      this.emitters.push({ building: b, damaged: b.damaged });
+      if (b.damaged) continue;
+      if (b.type === 'relay') relays.push(b);
+      if (b.type === 'overclocker') overclockers.push(b);
+    }
+
+    // Tag nearby buildings
+    for (const b of buildings) {
+      if (b.type === 'hub' || b.type === 'solar' || b.type === 'battery' || b.type === 'relay' || b.type === 'overclocker') continue;
+      for (const r of relays) {
+        if ((b.x - r.x) ** 2 + (b.z - r.z) ** 2 <= RELAY_RADIUS ** 2) {
+          b.relayBoost = true;
+          break;
+        }
+      }
+      for (const o of overclockers) {
+        if ((b.x - o.x) ** 2 + (b.z - o.z) ** 2 <= OVERCLOCKER_RADIUS ** 2) {
+          b.overclockBoost = true;
+          break;
+        }
+      }
+    }
+
+    // Build visual links between relays within range 16 (connects islands!)
+    if (relays.length === this.activeRelays.length && relays.every((r, i) => r === this.activeRelays[i])) return;
+    this.activeRelays = relays;
+    this.links = [];
+    for (let i = 0; i < relays.length; i++) {
+      for (let j = i + 1; j < relays.length; j++) {
+        const dist = Math.hypot(relays[i].x - relays[j].x, relays[i].z - relays[j].z);
+        if (dist <= 16) {
+          this.links.push({
+            x1: relays[i].x,
+            z1: relays[i].z,
+            x2: relays[j].x,
+            z2: relays[j].z,
+          });
+        }
+      }
+    }
+  }
 
   evaluate(
-    buildings: Building[],
+    buildings: readonly Building[],
     getCell: (x: number, z: number) => GridCell | null,
     dayCycleTime: number,
     dt: number,
@@ -27,34 +83,9 @@ export class PowerNetwork {
     const flareMult = solarFlareActive ? 2.0 : 1.0;
     const solarFactor = Math.max(0, 1 - eclipseFactor) * flareMult;
 
-    // Gather relays & overclockers
-    const relays: Building[] = [];
-    const overclockers: Building[] = [];
-    for (const b of buildings) {
-      b.relayBoost = false;
-      b.overclockBoost = false;
-      if (b.damaged) continue;
-      if (b.type === 'relay') relays.push(b);
-      if (b.type === 'overclocker') overclockers.push(b);
-    }
-
-    // Tag nearby buildings
-    for (const b of buildings) {
-      if (b.type === 'hub' || b.type === 'solar' || b.type === 'battery' || b.type === 'relay' || b.type === 'overclocker') continue;
-      for (const r of relays) {
-        const d = Math.hypot(b.x - r.x, b.z - r.z);
-        if (d <= RELAY_RADIUS) {
-          b.relayBoost = true;
-          break;
-        }
-      }
-      for (const o of overclockers) {
-        const d = Math.hypot(b.x - o.x, b.z - o.z);
-        if (d <= OVERCLOCKER_RADIUS) {
-          b.overclockBoost = true;
-          break;
-        }
-      }
+    // Placement changes the grid snapshot. Meteors and repairs change emitters in place.
+    if (this.layout !== buildings || this.emitters.some(e => e.building.damaged !== e.damaged)) {
+      this.connect(buildings);
     }
 
     let baseGeneration = 0;
@@ -65,8 +96,7 @@ export class PowerNetwork {
 
     for (const b of buildings) {
       const meta = BUILDINGS[b.type];
-      const cell = getCell(b.x, b.z);
-      b.edgeBonus = Boolean(b.type === 'solar' && cell?.isEdge);
+      b.edgeBonus = b.type === 'solar' && Boolean(getCell(b.x, b.z)?.isEdge);
 
       if (b.damaged) continue;
 
@@ -129,22 +159,6 @@ export class PowerNetwork {
       }
     }
 
-    // Build visual links between relays within range 14 (connects islands!)
-    const relayLinks: Array<{ x1: number; z1: number; x2: number; z2: number }> = [];
-    for (let i = 0; i < relays.length; i++) {
-      for (let j = i + 1; j < relays.length; j++) {
-        const dist = Math.hypot(relays[i].x - relays[j].x, relays[i].z - relays[j].z);
-        if (dist <= 16) {
-          relayLinks.push({
-            x1: relays[i].x,
-            z1: relays[i].z,
-            x2: relays[j].x,
-            z2: relays[j].z,
-          });
-        }
-      }
-    }
-
     const batteryPct = batteryCapacity > 0 ? (this.batteryStored / batteryCapacity) * 100 : 0;
 
     return {
@@ -164,7 +178,7 @@ export class PowerNetwork {
       eclipseFactor,
       dayCycleProgress: progress,
       deficit: net < -0.2 && efficiency < 0.99,
-      relayLinks,
+      relayLinks: this.links,
     };
   }
 }

@@ -324,6 +324,8 @@ export interface GameSettings {
   highQuality: boolean;
   meteorEvents: boolean;
   cameraHintDismissed: boolean;
+  guideEnabled?: boolean;
+  guideStep?: number;
   /** Low-poly models from Kenney's Space Kit */
   lowPolyModels: boolean;
 }

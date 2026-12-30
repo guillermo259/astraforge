@@ -53,6 +53,15 @@ import type {
   TierDef,
 } from './Types.ts';
 
+function hasRecipeInputs(b: Building): boolean {
+  const inputs = BUILDINGS[b.type].recipe!.inputs;
+  for (const key in inputs) {
+    const res = key as ResourceId;
+    if ((b.inputBuffer[res] ?? 0) < (inputs[res] ?? 0)) return false;
+  }
+  return true;
+}
+
 function emptyResourceRecord(): Record<ResourceId, number> {
   const rec = {} as Record<ResourceId, number>;
   for (const r of ALL_RESOURCES) rec[r] = 0;
@@ -116,6 +125,8 @@ export class Simulation {
     highQuality: true,
     meteorEvents: true,
     cameraHintDismissed: false,
+    guideEnabled: true,
+    guideStep: 0,
     lowPolyModels: true,
   };
 
@@ -190,6 +201,7 @@ export class Simulation {
     type: BuildingType,
     dir: Direction,
     filterResource: ResourceId | null = null,
+    deferConnections = false,
   ): Building | null {
     const cell = this.grid.getCell(x, z);
     if (!cell) return null;
@@ -226,8 +238,10 @@ export class Simulation {
     };
 
     cell.building = b;
-    this.recomputeNeighborCurves(x, z);
-    this.recomputeBridges();
+    if (!deferConnections) {
+      this.recomputeNeighborCurves(x, z);
+      this.recomputeBridges();
+    }
     return b;
   }
 
@@ -366,7 +380,10 @@ export class Simulation {
     return b.dir === travelDir;
   }
 
+  bridgeRevision = 0;
+
   recomputeBridges(): void {
+    this.bridgeRevision++;
     const all = this.grid.getAllBuildings();
     for (const b of all) {
       if (b.type !== 'bridge') continue;
@@ -666,7 +683,7 @@ export class Simulation {
     this.checkTierProgress(dt);
   }
 
-  private tickTransport(buildings: Building[], eff: number): void {
+  private tickTransport(buildings: readonly Building[], eff: number): void {
     // Deterministic order: move front slots first into downstream cells, then internal slot 0 -> 1
     for (const b of buildings) {
       if (b.damaged) continue;
@@ -789,10 +806,7 @@ export class Simulation {
     // Recipe machines
     if (!meta.recipe) return;
     if (b.outputQueue.length < 2) {
-      const hasAll = Object.entries(meta.recipe.inputs).every(
-        ([res, amt]) => (b.inputBuffer[res as ResourceId] ?? 0) >= (amt ?? 0),
-      );
-      if (hasAll) {
+      if (hasRecipeInputs(b)) {
         b.craftProgress += dt * this.getMachineSpeedMult(b);
         if (b.craftProgress >= meta.recipe.craftSeconds) {
           b.craftProgress -= meta.recipe.craftSeconds;
@@ -1046,9 +1060,8 @@ export class Simulation {
     if (meta.recipe) {
       if (b.efficiency < 0.5) return 'low_power';
       if (b.outputQueue.length >= 2) return 'blocked';
-      const missing = this.getMissingInputs(b);
-      if (missing.length === 0) return 'ok';
-      return missing.includes('coolant') ? 'no_fuel' : 'idle';
+      if ((b.inputBuffer.coolant ?? 0) < (meta.recipe.inputs.coolant ?? 0)) return 'no_fuel';
+      return hasRecipeInputs(b) ? 'ok' : 'idle';
     }
     return 'ok';
   }
@@ -1068,7 +1081,10 @@ export class Simulation {
       return { current, target: goal.target, done: current >= goal.target, sustainLeft: 0 };
     }
     if (goal.kind === 'build' && goal.building) {
-      const current = this.grid.getAllBuildings().filter((b) => b.type === goal.building && !b.damaged).length;
+      let current = 0;
+      for (const b of this.grid.getAllBuildings()) {
+        if (b.type === goal.building && !b.damaged) current++;
+      }
       return { current, target: goal.target, done: current >= goal.target, sustainLeft: 0 };
     }
     if (goal.kind === 'rate' && goal.resource) {
@@ -1111,6 +1127,7 @@ export class Simulation {
       if (this.tier < TIERS.length - 1) {
         this.credits += def.rewardCredits;
         this.tier++;
+        this.settings.guideStep = 0;
         this.tierBaseline = { ...this.lifetimeDelivered };
         const nextDef = this.currentTierDef;
         if (nextDef.unlocksIsland) {
@@ -1179,6 +1196,7 @@ export class Simulation {
     this.carriedRatesUntil = 0;
     this.dayCycleTime = 14;
     this.tier = 0;
+    this.settings.guideStep = 0;
     this.beaconComplete = false;
     this.credits = 200 + this.prestige.upgrades.start_credits * 250;
     this.lifetimeDelivered = emptyResourceRecord();
@@ -1302,6 +1320,8 @@ export class Simulation {
       volume: num(save.settings?.volume, this.settings.volume),
       highQuality: Boolean(save.settings?.highQuality ?? this.settings.highQuality),
       meteorEvents: Boolean(save.settings?.meteorEvents ?? this.settings.meteorEvents),
+      guideEnabled: Boolean(save.settings?.guideEnabled ?? true),
+      guideStep: Math.max(0, Math.trunc(num(save.settings?.guideStep))),
       cameraHintDismissed: Boolean(save.settings?.cameraHintDismissed ?? this.settings.cameraHintDismissed),
       lowPolyModels: Boolean(save.settings?.lowPolyModels ?? this.settings.lowPolyModels),
     };
@@ -1324,7 +1344,7 @@ export class Simulation {
       if (!Number.isInteger(sb.x) || !Number.isInteger(sb.z)) continue;
       const dir = ([0, 1, 2, 3] as const).find((d) => d === sb.dir) ?? 0;
       const filter = isResource(sb.filterResource) ? sb.filterResource : null;
-      const b = this.placeBuildingRaw(sb.x, sb.z, sb.type, dir, filter);
+      const b = this.placeBuildingRaw(sb.x, sb.z, sb.type, dir, filter, true);
       if (!b) continue;
       if (b.type === 'hub') hasHub = true;
       b.damaged = Boolean(sb.damaged);
@@ -1346,7 +1366,7 @@ export class Simulation {
         if (isResource(res)) b.slots[slot] = this.newItem(res, b.x, b.z, slot);
       }
     }
-    if (!hasHub) this.placeBuildingRaw(HUB_X, HUB_Z, 'hub', 0);
+    if (!hasHub) this.placeBuildingRaw(HUB_X, HUB_Z, 'hub', 0, null, true);
 
     // Curves first: bridge targeting depends on which belts are fed
     for (const b of this.grid.getAllBuildings()) {
@@ -1395,6 +1415,7 @@ export class Simulation {
     this.totalPlayTime = 0;
     this.credits = 180;
     this.tier = 0;
+    this.settings.guideStep = 0;
     this.beaconComplete = false;
     this.lifetimeDelivered = emptyResourceRecord();
     this.tierBaseline = emptyResourceRecord();

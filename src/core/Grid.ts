@@ -1,12 +1,61 @@
 import { ISLANDS, HUB_X, HUB_Z } from './Recipes.ts';
 import { DIR_DX, DIR_DZ } from './Types.ts';
-import type { Direction, GridCell, IslandId, ResourceId } from './Types.ts';
+import type { Building, Direction, GridCell, IslandId, ResourceId } from './Types.ts';
 
 function cellKey(x: number, z: number): string {
   return `${x},${z}`;
 }
 
+const minX = Math.min(...ISLANDS.map(i => i.minX));
+const minZ = Math.min(...ISLANDS.map(i => i.minZ));
+
+interface CellIndex {
+  buildings: Building[] | null;
+  temporary: Set<GridCell>;
+}
+
+/** Keep the sparse indexes in sync even when a cell is edited directly. */
+class Cell implements GridCell {
+  x: number;
+  z: number;
+  island: IslandId;
+  deposit: ResourceId | null = null;
+  tempDepositTicks = 0;
+  isEdge = false;
+  edgeMask = 0;
+  private index: CellIndex;
+  private occupant: Building | null = null;
+  private temporary: ResourceId | null = null;
+
+  constructor(x: number, z: number, island: IslandId, index: CellIndex) {
+    this.x = x;
+    this.z = z;
+    this.island = island;
+    this.index = index;
+  }
+
+  get building() { return this.occupant; }
+  set building(value: Building | null) {
+    this.occupant = value;
+    this.index.buildings = null;
+  }
+
+  get tempDeposit() { return this.temporary; }
+  set tempDeposit(value: ResourceId | null) {
+    this.temporary = value;
+    if (value) this.index.temporary.add(this);
+    else this.index.temporary.delete(this);
+  }
+}
+
 export class Grid {
+  private columns: GridCell[][] = [];
+  private index: CellIndex = { buildings: null, temporary: new Set() };
+
+  get tempDeposits(): ReadonlySet<GridCell> {
+    return this.index.temporary;
+  }
+
   readonly cells = new Map<string, GridCell>();
   private unlockedIslands = new Set<IslandId>(['core']);
 
@@ -21,17 +70,9 @@ export class Grid {
     for (const isl of ISLANDS) {
       for (let x = isl.minX; x <= isl.maxX; x++) {
         for (let z = isl.minZ; z <= isl.maxZ; z++) {
-          this.cells.set(cellKey(x, z), {
-            x,
-            z,
-            island: isl.id,
-            deposit: null,
-            tempDeposit: null,
-            tempDepositTicks: 0,
-            building: null,
-            isEdge: false,
-            edgeMask: 0,
-          });
+          const cell = new Cell(x, z, isl.id, this.index);
+          this.cells.set(cellKey(x, z), cell);
+          (this.columns[x - minX] ??= [])[z - minZ] = cell;
         }
       }
     }
@@ -93,7 +134,7 @@ export class Grid {
   }
 
   getCell(x: number, z: number): GridCell | null {
-    return this.cells.get(cellKey(x, z)) ?? null;
+    return this.columns[x - minX]?.[z - minZ] ?? null;
   }
 
   getNeighbor(x: number, z: number, dir: Direction): GridCell | null {
@@ -130,17 +171,20 @@ export class Grid {
     return c.tempDeposit ?? c.deposit;
   }
 
-  getAllBuildings(): import('./Types.ts').Building[] {
-    const list: import('./Types.ts').Building[] = [];
+  /** Stable cell order determines belt priority. Replace the snapshot on edits. */
+  getAllBuildings(): readonly Building[] {
+    if (this.index.buildings) return this.index.buildings;
+    const list: Building[] = [];
     for (const cell of this.cells.values()) {
       if (cell.building) list.push(cell.building);
     }
+    this.index.buildings = list;
     return list;
   }
 
   clearBuildings(): void {
-    for (const cell of this.cells.values()) {
-      cell.building = null;
+    for (const b of this.getAllBuildings()) this.getCell(b.x, b.z)!.building = null;
+    for (const cell of this.index.temporary) {
       cell.tempDeposit = null;
       cell.tempDepositTicks = 0;
     }
@@ -177,13 +221,10 @@ export class Grid {
   }
 
   tickTempDeposits(): void {
-    for (const c of this.cells.values()) {
-      if (c.tempDeposit) {
-        c.tempDepositTicks--;
-        if (c.tempDepositTicks <= 0) {
-          c.tempDeposit = null;
-          c.tempDepositTicks = 0;
-        }
+    for (const c of this.index.temporary) {
+      if (--c.tempDepositTicks <= 0) {
+        c.tempDeposit = null;
+        c.tempDepositTicks = 0;
       }
     }
   }

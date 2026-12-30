@@ -12,18 +12,30 @@ const POWER_HISTORY_MAX = 60;
 
 export class StatsTracker {
   private samples: DeliverySample[] = [];
+  private head = 0;
+  private total = 0;
+  private totals: Partial<Record<ResourceId, number>> = {};
   private powerHistory: number[] = [];
   private consumptionHistory: number[] = [];
   private sampleTimer = 0;
 
   recordDelivery(simTime: number, resource: ResourceId, amount = 1): void {
     this.samples.push({ time: simTime, resource, amount });
+    this.total += amount;
+    this.totals[resource] = (this.totals[resource] ?? 0) + amount;
   }
 
   prune(simTime: number): void {
     const cutoff = simTime - WINDOW_SECONDS;
-    while (this.samples.length > 0 && this.samples[0].time < cutoff) {
-      this.samples.shift();
+    while (this.head < this.samples.length && this.samples[this.head].time < cutoff) {
+      const { resource, amount } = this.samples[this.head++];
+      this.total -= amount;
+      this.totals[resource] = this.totals[resource]! - amount;
+    }
+    // Compact in batches instead of shifting the queue on every delivery.
+    if (this.head >= 64 && this.head * 2 >= this.samples.length) {
+      this.samples = this.samples.slice(this.head);
+      this.head = 0;
     }
   }
 
@@ -38,36 +50,26 @@ export class StatsTracker {
     }
   }
 
-  getRatePerMin(simTime: number, resource: ResourceId): number {
+  private windowLength(simTime: number): number {
     this.prune(simTime);
-    const effectiveWindow = Math.max(8, Math.min(WINDOW_SECONDS, simTime || WINDOW_SECONDS));
-    let total = 0;
-    for (const s of this.samples) {
-      if (s.resource === resource) total += s.amount;
-    }
-    return (total / effectiveWindow) * 60;
+    return Math.max(8, Math.min(WINDOW_SECONDS, simTime || WINDOW_SECONDS));
+  }
+
+  getRatePerMin(simTime: number, resource: ResourceId): number {
+    const seconds = this.windowLength(simTime);
+    return ((this.totals[resource] ?? 0) / seconds) * 60;
   }
 
   getAllRatesPerMin(simTime: number): Record<ResourceId, number> {
-    this.prune(simTime);
-    const effectiveWindow = Math.max(8, Math.min(WINDOW_SECONDS, simTime || WINDOW_SECONDS));
+    const seconds = this.windowLength(simTime);
     const out = {} as Record<ResourceId, number>;
-    for (const r of ALL_RESOURCES) out[r] = 0;
-    for (const s of this.samples) {
-      out[s.resource] += s.amount;
-    }
-    for (const r of ALL_RESOURCES) {
-      out[r] = (out[r] / effectiveWindow) * 60;
-    }
+    for (const r of ALL_RESOURCES) out[r] = ((this.totals[r] ?? 0) / seconds) * 60;
     return out;
   }
 
   getTotalRatePerMin(simTime: number): number {
-    this.prune(simTime);
-    const effectiveWindow = Math.max(8, Math.min(WINDOW_SECONDS, simTime || WINDOW_SECONDS));
-    let total = 0;
-    for (const s of this.samples) total += s.amount;
-    return (total / effectiveWindow) * 60;
+    const seconds = this.windowLength(simTime);
+    return (this.total / seconds) * 60;
   }
 
   getPowerHistory(): { generation: number[]; consumption: number[] } {
@@ -79,6 +81,9 @@ export class StatsTracker {
 
   reset(): void {
     this.samples = [];
+    this.head = 0;
+    this.total = 0;
+    this.totals = {};
     this.powerHistory = [];
     this.consumptionHistory = [];
     this.sampleTimer = 0;
