@@ -5,6 +5,13 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type { PowerSummary } from '../core/Types.ts';
+import { ColorGradingPass } from './colorGrading.ts';
+import { NO_MIRROR_LAYER } from './DeckReflection.ts';
+import { createSpaceEnvironment } from './environment.ts';
+import { setSurfaceDetail } from './pbrTextures.ts';
+
+/** Centre of the four asteroids, where the sun's shadow box is aimed */
+const MAP_CENTRE = new THREE.Vector3(-0.5, 0, -5.5);
 
 export class SceneManager {
   readonly scene = new THREE.Scene();
@@ -14,6 +21,8 @@ export class SceneManager {
 
   private composer: EffectComposer;
   private bloomPass: UnrealBloomPass;
+  private gradingPass = new ColorGradingPass();
+  private environment: THREE.Texture | null = null;
   private sunLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private rimLight: THREE.DirectionalLight;
@@ -38,6 +47,7 @@ export class SceneManager {
 
     this.camera = new THREE.PerspectiveCamera(44, w / h, 0.2, 420);
     this.camera.position.set(14, 18, 20);
+    this.camera.layers.enable(NO_MIRROR_LAYER);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -50,6 +60,10 @@ export class SceneManager {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     container.appendChild(this.renderer.domElement);
+
+    // Image-based lighting: what the PBR metals reflect
+    this.environment = createSpaceEnvironment(this.renderer);
+    this.scene.environment = this.environment;
 
     // Controls: RIGHT drag = orbit, MIDDLE drag = pan, scroll = zoom (LEFT reserved for building!)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -71,17 +85,21 @@ export class SceneManager {
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(0xfff1dc, 2.1);
-    this.sunLight.position.set(22, 28, 16);
+    this.sunLight.target.position.copy(MAP_CENTRE);
+    this.scene.add(this.sunLight.target);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
     this.sunLight.shadow.camera.near = 2;
     this.sunLight.shadow.camera.far = 90;
-    const d = 22;
+    // Just wide enough for the four islands, which keeps the shadow texels small
+    const d = 17;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.02;
+    this.sunLight.shadow.radius = 3;
     this.scene.add(this.sunLight);
 
     this.rimLight = new THREE.DirectionalLight(0x38bdf8, 0.72);
@@ -102,9 +120,10 @@ export class SceneManager {
     // Post-processing with calibrated selective bloom
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.36, 0.32, 0.92);
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.36, 0.42, 0.92);
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
+    this.composer.addPass(this.gradingPass);
 
     window.addEventListener('resize', this.onResize);
   }
@@ -120,6 +139,9 @@ export class SceneManager {
     this.highQuality = enabled;
     this.renderer.setPixelRatio(enabled ? Math.min(window.devicePixelRatio || 1, 1.5) : 1);
     this.renderer.shadowMap.enabled = enabled;
+    // Image-based lighting is costly per pixel, so the low preset lights with lamps only
+    this.scene.environment = enabled ? this.environment : null;
+    setSurfaceDetail(enabled);
     this.onResize();
   }
 
@@ -264,15 +286,17 @@ export class SceneManager {
       Math.cos(sunAngle) * 28,
       14 + Math.sin(power.dayCycleProgress * Math.PI) * 18,
       Math.sin(sunAngle) * 20,
-    );
+    ).add(MAP_CENTRE);
 
     const ecl = power.eclipseFactor;
     const sunColor = new THREE.Color(solarFlare ? 0xffe49e : 0xfff1dc);
     const eclipseColor = new THREE.Color(0x2d4172);
     this.sunLight.color.copy(sunColor).lerp(eclipseColor, ecl);
     this.sunLight.intensity = (solarFlare ? 2.8 : 2.15) * (1 - ecl * 0.76);
-    this.hemiLight.intensity = 0.74 - ecl * 0.34;
+    this.hemiLight.intensity = (this.highQuality ? 0.74 : 1.15) - ecl * 0.34;
     this.rimLight.intensity = 0.68 + ecl * 0.35;
+    this.scene.environmentIntensity = (solarFlare ? 0.75 : 0.6) * (1 - ecl * 0.6);
+    this.gradingPass.update(dt, ecl, solarFlare);
 
     const skyDay = new THREE.Color(solarFlare ? 0x2e2006 : 0x060b16);
     const skyEclipse = new THREE.Color(0x03050a);

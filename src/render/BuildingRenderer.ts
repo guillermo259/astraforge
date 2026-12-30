@@ -220,6 +220,7 @@ export class BuildingRenderer {
   private createTemplate(type: BuildingType, curve: -1 | 0 | 1): Template {
     const refs = createBuildingMesh(type, curve);
     const exclude = new Set<THREE.Object3D>([refs.statusHalo]);
+    if (refs.rig) exclude.add(refs.rig);
     const moving: MovingPart[] = [];
     for (const name of MOVING_NAMES) {
       const node = refs[name];

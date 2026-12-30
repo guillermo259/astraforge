@@ -1,9 +1,14 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { BUILDABLE_ORDER } from '../core/Recipes.ts';
+import { BUILDABLE_ORDER, ISLANDS } from '../core/Recipes.ts';
 import { Simulation } from '../core/Simulation.ts';
 import type { BuildingType } from '../core/Types.ts';
+import { createIslandDecor } from '../render/AsteroidDecor.ts';
 import { BuildingRenderer } from '../render/BuildingRenderer.ts';
+import { DeckReflection } from '../render/DeckReflection.ts';
+import { setSurfaceDetail, withPanelDetail } from '../render/pbrTextures.ts';
+import { RigRenderer } from '../render/RigRenderer.ts';
+import { armGeometry } from '../render/RobotArm.ts';
 import { createBuildingMesh } from '../render/MeshFactory.ts';
 import { loadKit, setKitEnabled } from '../render/KitModels.ts';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -17,8 +22,10 @@ function triangles(geometry: THREE.BufferGeometry): number {
 function meshTriangles(type: BuildingType, curve: -1 | 0 | 1): number {
   const refs = createBuildingMesh(type, curve);
   let total = 0;
+  // Halos are drawn per state and skinned arms per building, not instanced with the body
   refs.group.traverse((o) => {
-    if ((o as THREE.Mesh).isMesh && o !== refs.statusHalo) total += triangles((o as THREE.Mesh).geometry);
+    const mesh = o as THREE.SkinnedMesh;
+    if (mesh.isMesh && !mesh.isSkinnedMesh && o !== refs.statusHalo) total += triangles(mesh.geometry);
   });
   return total;
 }
@@ -118,6 +125,89 @@ describe('trial kit models', () => {
 
     setKitEnabled(false);
     expect(drawn()).toBe(classic);
+  });
+});
+
+describe('advanced graphics', () => {
+  it('skins the robot arm to six bones, blending along the hose', () => {
+    const geometry = armGeometry(0x22c55e);
+    const index = geometry.getAttribute('skinIndex');
+    const weight = geometry.getAttribute('skinWeight');
+    let blended = 0;
+    for (let i = 0; i < weight.count; i++) {
+      expect(weight.getX(i) + weight.getY(i)).toBeCloseTo(1, 5);
+      expect(Math.max(index.getX(i), index.getY(i))).toBeLessThan(6);
+      if (weight.getY(i) > 0.05 && weight.getY(i) < 0.95) blended++;
+    }
+    expect(blended).toBeGreaterThan(0);
+  });
+
+  it('gives arms to assemblers and star forges, and removes them on demolish', () => {
+    const group = new THREE.Group();
+    const rigs = new RigRenderer(group);
+    const sim = new Simulation();
+    sim.tier = 6;
+    sim.credits = 1e6;
+    sim.grid.clearBuildings();
+    sim.placeBuilding(1, 2, 'assembler', 1);
+    sim.placeBuilding(2, 2, 'starforge', 1);
+    sim.placeBuilding(3, 2, 'smelter', 1);
+    rigs.update(sim.grid.getAllBuildings(), 0.016);
+    expect(rigs.count).toBe(2);
+    sim.removeBuilding(1, 2);
+    sim.removeBuilding(2, 2);
+    rigs.update(sim.grid.getAllBuildings(), 0.016);
+    expect(rigs.count).toBe(0);
+    expect(group.children).toHaveLength(0);
+  });
+
+  it('strips surface maps for the low preset and restores them', () => {
+    const material = withPanelDetail(new THREE.MeshStandardMaterial());
+    const normalMap = material.normalMap;
+    expect(normalMap).not.toBeNull();
+    setSurfaceDetail(false);
+    expect(material.normalMap).toBeNull();
+    expect(withPanelDetail(new THREE.MeshStandardMaterial()).normalMap).toBeNull();
+    setSurfaceDetail(true);
+    expect(material.normalMap).toBe(normalMap);
+  });
+
+  it('scatters the same scenery every time, never over a buildable cell', () => {
+    for (const isl of ISLANDS) {
+      const a = createIslandDecor(isl).children as THREE.InstancedMesh[];
+      const b = createIslandDecor(isl).children as THREE.InstancedMesh[];
+      a.forEach((mesh, i) => expect(mesh.instanceMatrix.array).toEqual(b[i].instanceMatrix.array));
+      const matrix = new THREE.Matrix4();
+      const position = new THREE.Vector3();
+      for (const mesh of a) {
+        for (let n = 0; n < mesh.count; n++) {
+          mesh.getMatrixAt(n, matrix);
+          position.setFromMatrixPosition(matrix);
+          const inside =
+            position.x > isl.minX - 0.5 && position.x < isl.maxX + 0.5 && position.z > isl.minZ - 0.5 && position.z < isl.maxZ + 0.5;
+          if (inside) expect(position.y).toBeLessThan(-0.4);
+        }
+      }
+    }
+  });
+
+  it('mirrors exactly the unlocked decks', () => {
+    const group = new THREE.Group();
+    const open = ISLANDS.slice(0, 2);
+    new DeckReflection(group).rebuild(open);
+    const geometry = (group.children[0] as THREE.Mesh).geometry;
+    const p = geometry.getAttribute('position');
+    const index = geometry.index!;
+    let area = 0;
+    const triangle = new THREE.Triangle();
+    for (let i = 0; i < index.count; i += 3) {
+      triangle.a.fromBufferAttribute(p, index.getX(i));
+      triangle.b.fromBufferAttribute(p, index.getX(i + 1));
+      triangle.c.fromBufferAttribute(p, index.getX(i + 2));
+      area += triangle.getArea();
+    }
+    const expected = open.reduce((sum, isl) => sum + (isl.maxX - isl.minX + 1) * (isl.maxZ - isl.minZ + 1), 0);
+    expect(area).toBeCloseTo(expected, 4);
   });
 });
 

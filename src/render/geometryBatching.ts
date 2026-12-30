@@ -19,6 +19,9 @@ function materialSignature(material: THREE.Material): string {
     m.side,
     m.depthWrite,
     m.toneMapped,
+    m.map?.uuid,
+    m.normalMap?.uuid,
+    m.roughnessMap?.uuid,
   ].join('|');
 }
 
@@ -75,5 +78,6 @@ export function disposeObject(root: THREE.Object3D): void {
     const material = mesh.material;
     if (Array.isArray(material)) material.forEach((m) => m.dispose());
     else material?.dispose();
+    (child as THREE.SkinnedMesh).skeleton?.dispose();
   });
 }

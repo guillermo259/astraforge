@@ -81,6 +81,7 @@ if (existingSave) {
 }
 
 buildingSync = new BuildingSync(sceneMgr.scene, sim);
+buildingSync.setHighQuality(sim.settings.highQuality);
 const itemRenderer = new ItemRenderer(sceneMgr.scene);
 const builder = new Builder(sceneMgr.scene, sceneMgr.camera, sceneMgr.renderer.domElement, sim, audio);
 
@@ -96,7 +97,10 @@ hud.onStartGame = () => {
   builder.setEnabled(true);
 };
 hud.onFocusIsland = (x, z, dist) => sceneMgr.focusPoint(x, z, dist);
-hud.onQualityChange = (high) => sceneMgr.setHighQuality(high);
+hud.onQualityChange = (high) => {
+  sceneMgr.setHighQuality(high);
+  buildingSync.setHighQuality(high);
+};
 hud.onSaveNow = () => saveToLocalStorage(sim.serialize());
 hud.onModelsChange = () => void applyModelSetting();
 hud.onResetSave = () => {
@@ -108,6 +112,7 @@ hud.onApplyImportedSave = (data) => {
   sim.hydrate(data, false);
   saveToLocalStorage(sim.serialize());
   sceneMgr.setHighQuality(sim.settings.highQuality);
+  buildingSync.setHighQuality(sim.settings.highQuality);
   audio.setConfig(sim.settings.muted, sim.settings.volume);
   void applyModelSetting();
 };

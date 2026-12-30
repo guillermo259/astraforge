@@ -4,6 +4,7 @@
  */
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { rockMaps, withPanelDetail, withSurfaceMaps } from './pbrTextures.ts';
 
 export type KitModelName =
   | 'machine_generator'
@@ -103,8 +104,30 @@ function bake(scene: THREE.Object3D): KitPart[] {
     bounds.union(geometry.boundingBox!);
   }
   const centre = bounds.getCenter(new THREE.Vector3());
-  for (const { geometry } of parts) geometry.translate(-centre.x, -bounds.min.y, -centre.z);
+  for (const { geometry } of parts) {
+    geometry.translate(-centre.x, -bounds.min.y, -centre.z);
+    projectUvs(geometry);
+  }
   return parts;
+}
+
+/** The pack ships no usable UVs, so map each face by the axis it points along */
+function projectUvs(geometry: THREE.BufferGeometry): void {
+  const position = geometry.getAttribute('position');
+  const normal = geometry.getAttribute('normal');
+  const uv = new Float32Array(position.count * 2);
+  for (let i = 0; i < position.count; i++) {
+    const nx = Math.abs(normal.getX(i));
+    const ny = Math.abs(normal.getY(i));
+    const nz = Math.abs(normal.getZ(i));
+    const x = position.getX(i);
+    const y = position.getY(i);
+    const z = position.getZ(i);
+    if (ny >= nx && ny >= nz) uv.set([x, z], i * 2);
+    else if (nx >= nz) uv.set([z, y], i * 2);
+    else uv.set([x, y], i * 2);
+  }
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
 }
 
 function createMaterial(name: string, colors: KitColors): THREE.MeshStandardMaterial {
@@ -115,6 +138,13 @@ function createMaterial(name: string, colors: KitColors): THREE.MeshStandardMate
   if (accented) {
     material.emissive.setHex(colors.accent);
     material.emissiveIntensity = name === 'crystal' ? (colors.glow ?? 0.9) : 0.3;
+  }
+  if (isRock) {
+    const { map, normalMap } = rockMaps();
+    material.color.multiplyScalar(1.35);
+    withSurfaceMaps(material, { map, normalMap });
+  } else if (name !== 'crystal') {
+    withPanelDetail(material);
   }
   return material;
 }
