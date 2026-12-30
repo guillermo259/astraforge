@@ -5,6 +5,10 @@ import { Simulation } from '../core/Simulation.ts';
 import type { BuildingType } from '../core/Types.ts';
 import { BuildingRenderer } from '../render/BuildingRenderer.ts';
 import { createBuildingMesh } from '../render/MeshFactory.ts';
+import { loadKit, setKitEnabled } from '../render/KitModels.ts';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+// @ts-expect-error Node typings are not part of the browser tsconfig
+import { readFile } from 'node:fs/promises';
 
 function triangles(geometry: THREE.BufferGeometry): number {
   return (geometry.index ?? geometry.attributes.position).count / 3;
@@ -77,3 +81,43 @@ describe('BuildingRenderer', () => {
     expect(group.children.length).toBe(batches);
   });
 });
+
+describe('trial kit models', () => {
+  const load = async (name: string) => {
+    const file = await readFile(new URL(`../../public/models/kenney-space-kit/${name}.glb`, import.meta.url));
+    const data = file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength);
+    return (await new GLTFLoader().parseAsync(data, '')).scene;
+  };
+
+  it('swaps the pilot machines and back without losing geometry', async () => {
+    const types = ['assembler', 'refinery', 'extractor', 'extractor_mk2'] as const;
+    const count = () => types.reduce((sum, type) => sum + meshTriangles(type, 0), 0);
+    const group = new THREE.Group();
+    const renderer = new BuildingRenderer(group);
+    const sim = new Simulation();
+    sim.tier = 6;
+    sim.credits = 1e6;
+    sim.grid.clearBuildings();
+    types.forEach((type, i) => sim.placeBuilding(i - 2, 2, type, 1));
+    const drawn = () => {
+      draw(renderer, sim);
+      // Status halos (48 triangles) are drawn on top of the models
+      return instanced(group)
+        .filter((m) => m.geometry.type !== 'RingGeometry' || triangles(m.geometry) !== 48)
+        .reduce((sum, m) => sum + triangles(m.geometry) * m.count, 0);
+    };
+
+    const classic = count();
+    expect(drawn()).toBe(classic);
+
+    await loadKit(load);
+    setKitEnabled(true);
+    const kit = count();
+    expect(kit).toBeGreaterThan(classic);
+    expect(drawn()).toBe(kit);
+
+    setKitEnabled(false);
+    expect(drawn()).toBe(classic);
+  });
+});
+

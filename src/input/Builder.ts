@@ -7,6 +7,7 @@ import type { BlueprintEntry, Building, BuildingType, Direction, GridCell } from
 import type { SoundEngine } from '../audio/SoundEngine.ts';
 import { createBuildingMesh } from '../render/MeshFactory.ts';
 import { disposeObject } from '../render/geometryBatching.ts';
+import { isKitActive } from '../render/KitModels.ts';
 
 export type BuilderMode = 'build' | 'demolish' | 'blueprint_select' | 'blueprint_paste';
 
@@ -33,6 +34,7 @@ export class Builder {
   private ghostGroup = new THREE.Group();
   private previewMesh: THREE.Group | null = null;
   private previewType: BuildingType | null = null;
+  private previewKit = false;
   private pasteGroup = new THREE.Group();
   private selectionBoxMesh: THREE.Mesh;
   private tileHighlight: THREE.Mesh;
@@ -233,6 +235,7 @@ export class Builder {
     refs.statusHalo.visible = false;
     this.previewMesh = refs.group;
     this.previewType = this.selectedType;
+    this.previewKit = isKitActive();
     this.ghostGroup.add(refs.group);
     this.updateGhostVisibility();
   }
@@ -300,7 +303,7 @@ export class Builder {
       (this.tileHighlight.material as THREE.MeshBasicMaterial).color.setHex(0x38bdf8);
     } else {
       // Build mode preview
-      if (this.previewType !== this.selectedType) this.rebuildGhost();
+      if (this.previewType !== this.selectedType || this.previewKit !== isKitActive()) this.rebuildGhost();
       const check = this.sim.canPlace(coord.x, coord.z, this.selectedType);
       const highlightColor = check.upgrade
         ? 0xa78bfa

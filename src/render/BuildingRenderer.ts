@@ -6,6 +6,7 @@ import { InstanceBatcher } from './InstanceBatcher.ts';
 import type { BatchPart } from './InstanceBatcher.ts';
 import { mergeByMaterial } from './geometryBatching.ts';
 import { createBuildingMesh } from './MeshFactory.ts';
+import { isKitActive } from './KitModels.ts';
 
 type MovingName = 'spinner' | 'spinner2' | 'piston' | 'fillBar' | 'filterGem';
 
@@ -207,7 +208,7 @@ export class BuildingRenderer {
 
   private getTemplate(b: Building): Template {
     const curve = b.type === 'rail' || b.type === 'rail_mk2' ? railCurve(b.dir, b.inDir) : 0;
-    const key = `${b.type}:${curve}`;
+    const key = `${b.type}:${curve}:${isKitActive()}`;
     let template = this.templates.get(key);
     if (!template) {
       template = this.createTemplate(b.type, curve);
