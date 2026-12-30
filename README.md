@@ -4,6 +4,7 @@
 [![Forks][forks-shield]][forks-url]
 [![Stargazers][stars-shield]][stars-url]
 [![Issues][issues-shield]][issues-url]
+[![License][license-shield]][license-url]
 
 <br />
 <div align="center">
@@ -45,6 +46,7 @@
     <li><a href="#uso">Uso</a></li>
     <li><a href="#roadmap">Roadmap</a></li>
     <li><a href="#contribuir">Contribuir</a></li>
+    <li><a href="#licencia">Licencia</a></li>
     <li><a href="#contacto">Contacto</a></li>
     <li><a href="#agradecimientos">Agradecimientos</a></li>
   </ol>
@@ -187,6 +189,17 @@ Cada tiempo es la mediana de siete tandas tras dos de calentamiento. Se mide la 
 
 <p align="right">(<a href="#readme-top">volver arriba</a>)</p>
 
+## Licencia
+
+El código se distribuye bajo la licencia MIT. Consulta el archivo [`LICENSE`](LICENSE) para más información.
+
+Excepciones:
+
+- Los modelos 3D de `public/models/kenney-space-kit/` son de Kenney y se distribuyen bajo CC0. Su archivo `License.txt` se mantiene junto a ellos.
+- El logo y la imagen de `public/art/` no están cubiertos por MIT. Todos los derechos están reservados.
+
+<p align="right">(<a href="#readme-top">volver arriba</a>)</p>
+
 ## Contacto
 
 guillermo259
@@ -226,3 +239,5 @@ Enlace del proyecto: [https://github.com/guillermo259/astraforge](https://github
 [nodejs-url]: https://nodejs.org/
 [github-actions-shield]: https://img.shields.io/badge/GitHub_Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white
 [github-actions-url]: https://github.com/features/actions
+[license-shield]: https://img.shields.io/github/license/guillermo259/astraforge.svg?style=for-the-badge
+[license-url]: https://github.com/guillermo259/astraforge/blob/main/LICENSE
