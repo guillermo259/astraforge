@@ -1,0 +1,155 @@
+import { describe, it, expect } from 'vitest';
+import { Simulation } from '../core/Simulation.ts';
+import { encodeBlueprint, decodeBlueprint } from '../core/Blueprint.ts';
+import { computeOfflineProgress } from '../core/SaveSystem.ts';
+import { DAY_CYCLE_SECONDS, HUB_X, HUB_Z, TICK_RATE } from '../core/Recipes.ts';
+
+function advanceSeconds(sim: Simulation, seconds: number): void {
+  const ticks = Math.round(seconds * TICK_RATE);
+  for (let i = 0; i < ticks; i++) sim.step();
+}
+
+describe('Astraforge Simulation', () => {
+  it('extracts iron, smelts ingot, and delivers to Hub', () => {
+    const sim = new Simulation();
+    // Starter has extractor at (-4,0)->rail at (-3,0). Put smelter at (-2,0) and rail at (-1,0) -> Hub (0,0)
+    expect(sim.placeBuilding(-2, 0, 'smelter', 1).ok).toBe(true);
+    expect(sim.placeBuilding(-1, 0, 'rail', 1).ok).toBe(true);
+
+    advanceSeconds(sim, 20);
+    expect(sim.lifetimeDelivered.ingot).toBeGreaterThanOrEqual(4);
+  });
+
+  it('completes Tier 0 and unlocks Tier 1 buildings', () => {
+    const sim = new Simulation();
+    sim.placeBuilding(-2, 0, 'smelter', 1);
+    sim.placeBuilding(-1, 0, 'rail', 1);
+    advanceSeconds(sim, 40);
+    expect(sim.tier).toBeGreaterThanOrEqual(1);
+    expect(sim.isBuildingUnlocked('press')).toBe(true);
+    expect(sim.isBuildingUnlocked('solar')).toBe(true);
+  });
+
+  it('gives +25% edge bonus to solar panels and handles eclipse with batteries', () => {
+    const sim = new Simulation();
+    sim.tier = 2;
+    sim.credits = 1000;
+    sim.grid.setUnlockedByTier(2);
+
+    sim.placeBuilding(-6, 0, 'solar', 0); // Edge cell
+    sim.placeBuilding(-1, 1, 'solar', 0); // Interior cell
+    sim.placeBuilding(-1, 2, 'battery', 0);
+
+    sim.dayCycleTime = 10; // Full sunlight
+    sim.step();
+    const edgeSolar = sim.grid.getCell(-6, 0)!.building!;
+    const innerSolar = sim.grid.getCell(-1, 1)!.building!;
+    expect(edgeSolar.edgeBonus).toBe(true);
+    expect(innerSolar.edgeBonus).toBe(false);
+    expect(sim.powerSummary.solarGeneration).toBeCloseTo(14 * 1.25 + 14, 1);
+
+    // Move into deep eclipse
+    sim.power.batteryStored = 200;
+    sim.dayCycleTime = DAY_CYCLE_SECONDS * 0.86;
+    sim.step();
+    expect(sim.powerSummary.isEclipse).toBe(true);
+    expect(sim.powerSummary.solarGeneration).toBeCloseTo(0, 1);
+  });
+
+  it('supports bridge spanning across empty space to Cryo Island', () => {
+    const sim = new Simulation();
+    sim.tier = 2;
+    sim.credits = 1000;
+    sim.grid.setUnlockedByTier(2);
+
+    // Core ends at x=5, Cryo starts at x=8 -> distance 3 tiles!
+    sim.placeBuilding(5, 0, 'bridge', 1);
+    sim.placeBuilding(8, 0, 'rail', 3);
+    const bridge = sim.grid.getCell(5, 0)!.building!;
+    expect(bridge.bridgeTarget).toEqual({ x: 8, z: 0 });
+    expect(bridge.bridgeSpan).toBe(3);
+
+    // Send an item into the bridge
+    expect(sim.tryAcceptItem(bridge, 'ice', 4, 0, 1)).toBe(true);
+    advanceSeconds(sim, 2);
+    const destRail = sim.grid.getCell(8, 0)!.building!;
+    expect(destRail.slots[0]?.type === 'ice' || destRail.slots[1]?.type === 'ice').toBe(true);
+  });
+
+  it('supports in-place Mk.I -> Mk.II rail upgrade preserving items', () => {
+    const sim = new Simulation();
+    sim.tier = 3;
+    sim.credits = 500;
+    const rail = sim.grid.getCell(-3, 0)!.building!;
+    expect(rail.type).toBe('rail');
+    sim.tryAcceptItem(rail, 'iron', -4, 0, 1);
+
+    const res = sim.placeBuilding(-3, 0, 'rail_mk2', 1);
+    expect(res.ok).toBe(true);
+    expect(res.upgraded).toBe(true);
+    expect(sim.grid.getCell(-3, 0)!.building!.type).toBe('rail_mk2');
+    expect(sim.grid.getCell(-3, 0)!.building!.slots[0]?.type).toBe('iron');
+  });
+
+  it('routes items cleanly through filter sorter', () => {
+    const sim = new Simulation();
+    sim.tier = 3;
+    sim.credits = 500;
+    // Filter at (1, 2) facing east (1): right side is south (+Z, (1,3)), straight is east ((2,2))
+    sim.placeBuilding(1, 2, 'filter', 1, false, 'slag');
+    sim.placeBuilding(1, 3, 'rail', 0);
+    sim.placeBuilding(2, 2, 'rail', 1);
+
+    const filter = sim.grid.getCell(1, 2)!.building!;
+    expect(sim.tryAcceptItem(filter, 'slag', 0, 2, 1)).toBe(true);
+    sim.step();
+    const rightRail = sim.grid.getCell(1, 3)!.building!;
+    expect(rightRail.slots[0]?.type || rightRail.slots[1]?.type).toBe('slag');
+
+    expect(sim.tryAcceptItem(filter, 'wafer', 0, 2, 1)).toBe(true);
+    sim.step();
+    const straightRail = sim.grid.getCell(2, 2)!.building!;
+    expect(straightRail.slots[0]?.type || straightRail.slots[1]?.type).toBe('wafer');
+  });
+
+  it('encodes and decodes AF2 blueprints losslessly', () => {
+    const sample = [
+      { dx: 0, dz: 0, type: 'extractor' as const, dir: 1 as const },
+      { dx: 1, dz: 0, type: 'filter' as const, dir: 1 as const, filterResource: 'slag' as const },
+    ];
+    const code = encodeBlueprint(sample);
+    expect(code.startsWith('AF2:')).toBe(true);
+    const decoded = decodeBlueprint(code);
+    expect(decoded).toEqual(sample);
+  });
+
+  it('computes instant offline progress from measured rates', () => {
+    const sim = new Simulation();
+    const save = sim.serialize();
+    save.savedAt = Date.now() - 3600 * 1000; // 1 hour ago
+    save.measuredRates.ingot = 20;
+    save.lastEfficiency = 1;
+
+    const report = computeOfflineProgress(save, Date.now());
+    expect(report).not.toBeNull();
+    expect(report!.gained.ingot).toBe(900); // 20/min * 60min * 0.75
+    expect(sim.grid.getCell(HUB_X, HUB_Z)?.building?.type).toBe('hub');
+  });
+
+  it('handles full undo and keeps blueprints across Ascension', () => {
+    const sim = new Simulation();
+    const before = sim.credits;
+    sim.placeBuilding(-2, 0, 'smelter', 1);
+    expect(sim.credits).toBe(before - 30);
+    expect(sim.undo()).toBe(1);
+    expect(sim.grid.getCell(-2, 0)?.building).toBeNull();
+    expect(sim.credits).toBe(before);
+
+    sim.saveBlueprint('Mi Módulo', encodeBlueprint([{ dx: 0, dz: 0, type: 'rail', dir: 1 }]), 1);
+    const bpCount = sim.blueprints.length;
+    sim.ascend();
+    expect(sim.blueprints.length).toBe(bpCount);
+    expect(sim.prestige.ascensions).toBe(1);
+    expect(sim.prestige.aetherCores).toBeGreaterThanOrEqual(1);
+  });
+});

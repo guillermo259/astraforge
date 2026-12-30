@@ -1,0 +1,926 @@
+import {
+  ACHIEVEMENTS,
+  BUILDABLE_ORDER,
+  BUILDINGS,
+  ISLANDS,
+  PRESTIGE_UPGRADES,
+  RESOURCES,
+  TIERS,
+  getRecipeItemsPerMin,
+} from '../core/Recipes.ts';
+import type { Simulation } from '../core/Simulation.ts';
+import { decodeBlueprint } from '../core/Blueprint.ts';
+import { exportSaveJson, parseSaveJson } from '../core/SaveSystem.ts';
+import { ALL_RESOURCES } from '../core/Types.ts';
+import type {
+  BuildingCategory,
+  BuildingType,
+  NotificationEvent,
+  OfflineReport,
+  ResourceId,
+} from '../core/Types.ts';
+import type { Builder, HoverInfo } from '../input/Builder.ts';
+import type { SoundEngine } from '../audio/SoundEngine.ts';
+import { ICONS } from './Icons.ts';
+
+type DrawerTab = 'recipes' | 'stats' | 'blueprints' | 'achievements' | 'prestige' | 'settings';
+
+export class Hud {
+  private category: BuildingCategory = 'logistics';
+  private drawerOpen = false;
+  private drawerTab: DrawerTab = 'recipes';
+  private objectiveCollapsed = false;
+  private titleVisible = true;
+  private hoverInfo: HoverInfo | null = null;
+  private lastUiSync = 0;
+
+  private titleEl!: HTMLElement;
+  private topBarEl!: HTMLElement;
+  private objectiveEl!: HTMLElement;
+  private eventBannerEl!: HTMLElement;
+  private dockEl!: HTMLElement;
+  private drawerEl!: HTMLElement;
+  private tooltipEl!: HTMLElement;
+  private toastContainer!: HTMLElement;
+  private modalRoot!: HTMLElement;
+
+  onStartGame?: () => void;
+  onFocusIsland?: (x: number, z: number, dist: number) => void;
+  onQualityChange?: (high: boolean) => void;
+  onResetSave?: () => void;
+  onSaveNow?: () => void;
+  onApplyImportedSave?: (data: ReturnType<Simulation['serialize']>) => void;
+
+  private root: HTMLElement;
+  private popupsLayer: HTMLElement;
+  private sim: Simulation;
+  private builder: Builder;
+  private audio: SoundEngine;
+  private hasExistingSave: boolean;
+
+  constructor(
+    root: HTMLElement,
+    popupsLayer: HTMLElement,
+    sim: Simulation,
+    builder: Builder,
+    audio: SoundEngine,
+    hasExistingSave: boolean,
+  ) {
+    this.root = root;
+    this.popupsLayer = popupsLayer;
+    this.sim = sim;
+    this.builder = builder;
+    this.audio = audio;
+    this.hasExistingSave = hasExistingSave;
+    this.mount();
+    this.renderAll();
+  }
+
+  private mount(): void {
+    this.root.innerHTML = `
+      <div id="title-overlay" class="title-overlay">
+        <div class="title-card">
+          <div class="title-mark">ASTRAFORGE</div>
+          <p class="title-sub">Micro-Planta de Automatización en Asteroides</p>
+          <div class="title-actions">
+            <button id="btn-start" class="btn-primary btn-lg">${this.hasExistingSave ? 'Continuar Partida' : 'Iniciar Planta'}</button>
+            ${this.hasExistingSave ? '<button id="btn-new-game" class="btn-ghost">Nueva</button>' : ''}
+          </div>
+          <div class="title-hints">
+            <span>Clic izq: Construir</span>
+            <span>Clic der: Orbitar</span>
+            <span>R: Rotar</span>
+            <span>X: Demoler</span>
+            <span>WASD: Panear</span>
+          </div>
+        </div>
+      </div>
+
+      <header id="top-bar" class="top-bar hidden"></header>
+      <div id="event-banner" class="event-banner hidden"></div>
+      <aside id="objective-card" class="objective-card hidden"></aside>
+      <section id="build-dock" class="build-dock hidden"></section>
+      <aside id="side-drawer" class="side-drawer hidden"></aside>
+      <div id="hover-tooltip" class="hover-tooltip hidden"></div>
+      <div id="toast-container" class="toast-container"></div>
+      <div id="modal-root" class="modal-root hidden"></div>
+    `;
+
+    this.titleEl = this.root.querySelector('#title-overlay')!;
+    this.topBarEl = this.root.querySelector('#top-bar')!;
+    this.objectiveEl = this.root.querySelector('#objective-card')!;
+    this.eventBannerEl = this.root.querySelector('#event-banner')!;
+    this.dockEl = this.root.querySelector('#build-dock')!;
+    this.drawerEl = this.root.querySelector('#side-drawer')!;
+    this.tooltipEl = this.root.querySelector('#hover-tooltip')!;
+    this.toastContainer = this.root.querySelector('#toast-container')!;
+    this.modalRoot = this.root.querySelector('#modal-root')!;
+
+    this.root.querySelector('#btn-start')?.addEventListener('click', () => {
+      this.dismissTitle();
+    });
+    this.root.querySelector('#btn-new-game')?.addEventListener('click', () => {
+      if (confirm('¿Empezar una partida nueva desde Tier 0? Se perderá el progreso actual.')) {
+        this.onResetSave?.();
+        this.dismissTitle();
+      }
+    });
+  }
+
+  private dismissTitle(): void {
+    this.titleVisible = false;
+    this.titleEl.classList.add('fade-out');
+    setTimeout(() => this.titleEl.classList.add('hidden'), 320);
+    this.topBarEl.classList.remove('hidden');
+    this.objectiveEl.classList.remove('hidden');
+    this.dockEl.classList.remove('hidden');
+    this.audio.unlock();
+    this.audio.playTierComplete();
+    this.onStartGame?.();
+    this.renderAll();
+
+    if (this.sim.offlineReport) {
+      this.showOfflineModal(this.sim.offlineReport);
+      this.sim.offlineReport = null;
+    }
+  }
+
+  setHoverInfo(info: HoverInfo | null): void {
+    this.hoverInfo = info;
+    this.renderTooltip();
+  }
+
+  spawnFloatingPopup(screenX: number, screenY: number, text: string, color: string): void {
+    if (this.titleVisible) return;
+    const el = document.createElement('div');
+    el.className = 'floating-popup';
+    el.style.left = `${screenX}px`;
+    el.style.top = `${screenY}px`;
+    el.style.color = color;
+    el.textContent = text;
+    this.popupsLayer.appendChild(el);
+    setTimeout(() => el.remove(), 1100);
+  }
+
+  notify(ev: NotificationEvent): void {
+    const el = document.createElement('div');
+    el.className = `toast toast-${ev.kind}`;
+    el.innerHTML = `<div class="toast-title">${ev.title}</div><div class="toast-msg">${ev.message}</div>`;
+    this.toastContainer.appendChild(el);
+    requestAnimationFrame(() => el.classList.add('show'));
+    setTimeout(() => {
+      el.classList.remove('show');
+      setTimeout(() => el.remove(), 260);
+    }, 4200);
+  }
+
+  showOfflineModal(report: OfflineReport): void {
+    const mins = Math.round(report.cappedSeconds / 60);
+    const itemsHtml = Object.entries(report.gained)
+      .filter(([, n]) => (n ?? 0) > 0)
+      .map(
+        ([res, n]) =>
+          `<div class="offline-row"><span class="dot" style="background:${RESOURCES[res as ResourceId].color}"></span><span>${RESOURCES[res as ResourceId].name}</span><strong>+${n}</strong></div>`,
+      )
+      .join('');
+    this.showModal(
+      'Producción Offline',
+      `Tu planta estuvo operando durante <strong>${mins} min</strong> (eficiencia ${report.efficiencyPct}%).`,
+      `<div class="offline-list">${itemsHtml}</div><div class="offline-total">Créditos ganados: <strong>+${report.creditsGained.toLocaleString('es-ES')} cr</strong></div>`,
+      `<button class="btn-primary" id="modal-ok">Recoger</button>`,
+    );
+    this.modalRoot.querySelector('#modal-ok')?.addEventListener('click', () => this.closeModal());
+  }
+
+  showBeaconVictoryModal(): void {
+    const pending = this.sim.getPendingAetherCores();
+    this.showModal(
+      '¡Faro Orbital Encendido!',
+      'Completaste el sector completo y encendiste el haz interestelar sobre el asteroide.',
+      `<div class="victory-stats">
+        <div><span>Tiempo total</span><strong>${Math.round(this.sim.totalPlayTime / 60)} min</strong></div>
+        <div><span>Estructuras construidas</span><strong>${this.sim.totalBuilt}</strong></div>
+        <div><span>Núcleos de Éter disponibles</span><strong>+${pending}</strong></div>
+      </div>`,
+      `<button class="btn-ghost" id="modal-keep">Seguir construyendo</button>
+       <button class="btn-primary" id="modal-ascend">Ascender ahora</button>`,
+    );
+    this.modalRoot.querySelector('#modal-keep')?.addEventListener('click', () => this.closeModal());
+    this.modalRoot.querySelector('#modal-ascend')?.addEventListener('click', () => {
+      this.closeModal();
+      this.drawerOpen = true;
+      this.drawerTab = 'prestige';
+      this.renderDrawer();
+    });
+  }
+
+  showBlueprintCapturedModal(code: string, count: number): void {
+    this.showModal(
+      'Blueprint Capturado',
+      `Se copiaron <strong>${count} estructuras</strong> con coordenadas relativas.`,
+      `<label class="field-label">Nombre del módulo
+         <input id="bp-name-input" class="text-input" value="Módulo ${this.sim.blueprints.length}" maxlength="32" />
+       </label>
+       <label class="field-label">Código compartible (AF2)
+         <textarea id="bp-code-output" class="code-box" readonly>${code}</textarea>
+       </label>`,
+      `<button class="btn-ghost" id="bp-copy-only">Copiar código</button>
+       <button class="btn-primary" id="bp-save-btn">Guardar y copiar</button>`,
+    );
+    this.modalRoot.querySelector('#bp-copy-only')?.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(code);
+      this.notify({ kind: 'success', title: 'Copiado', message: 'Código AF2 copiado al portapapeles.' });
+    });
+    this.modalRoot.querySelector('#bp-save-btn')?.addEventListener('click', () => {
+      const nameInput = this.modalRoot.querySelector('#bp-name-input') as HTMLInputElement;
+      this.sim.saveBlueprint(nameInput.value, code, count);
+      void navigator.clipboard?.writeText(code);
+      this.closeModal();
+      this.notify({ kind: 'success', title: 'Blueprint guardado', message: `"${nameInput.value}" listo para pegar.` });
+      this.renderDrawer();
+      this.onSaveNow?.();
+    });
+  }
+
+  private showModal(title: string, subtitle: string, bodyHtml: string, actionsHtml: string): void {
+    this.modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-card">
+          <h2>${title}</h2>
+          <p class="modal-sub">${subtitle}</p>
+          <div class="modal-body">${bodyHtml}</div>
+          <div class="modal-actions">${actionsHtml}</div>
+        </div>
+      </div>
+    `;
+    this.modalRoot.classList.remove('hidden');
+  }
+
+  private closeModal(): void {
+    this.modalRoot.classList.add('hidden');
+    this.modalRoot.innerHTML = '';
+  }
+
+  tickSync(nowMs: number): void {
+    if (this.titleVisible) return;
+    if (nowMs - this.lastUiSync < 220) return;
+    this.lastUiSync = nowMs;
+    this.renderTopBar();
+    this.renderObjective();
+    this.renderEventBanner();
+    if (this.drawerOpen && (this.drawerTab === 'stats' || this.drawerTab === 'prestige')) {
+      this.renderDrawerContent();
+    }
+  }
+
+  renderAll(): void {
+    if (this.titleVisible) return;
+    this.renderTopBar();
+    this.renderObjective();
+    this.renderEventBanner();
+    this.renderDock();
+    this.renderDrawer();
+    this.renderTooltip();
+  }
+
+  private renderTopBar(): void {
+    const p = this.sim.powerSummary;
+    const damaged = this.sim.getDamagedCount();
+    const isEcl = p.isEclipse;
+    const mwClass = p.deficit ? 'stat-danger' : p.net >= 0 ? 'stat-ok' : 'stat-warn';
+    const sunLabel = isEcl ? 'Eclipse' : this.sim.events.isSolarFlare ? 'Ráfaga ×2' : 'Sol';
+
+    this.topBarEl.innerHTML = `
+      <div class="bar-group">
+        <span class="brand-chip">ASTRAFORGE</span>
+        <div class="metric">
+          <span class="metric-label">Créditos</span>
+          <span class="metric-val amber">${Math.floor(this.sim.credits).toLocaleString('es-ES')}</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Tier</span>
+          <span class="metric-val">${this.sim.tier} / ${TIERS.length - 1}</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Faro</span>
+          <span class="metric-val cyan">${this.sim.beaconStage} / 4</span>
+        </div>
+      </div>
+
+      <div class="bar-group power-group">
+        <div class="power-chip ${isEcl ? 'eclipse' : this.sim.events.isSolarFlare ? 'flare' : ''}" title="Ciclo solar / eclipse">
+          <span class="ico">${isEcl ? ICONS.moon : ICONS.sun}</span>
+          <span>${sunLabel}</span>
+        </div>
+        <div class="power-meter ${mwClass}">
+          <span class="ico">${ICONS.bolt}</span>
+          <strong>${Math.round(p.generation)}</strong><span>/ ${Math.round(p.consumption)} MW</span>
+        </div>
+        <div class="battery-meter" title="Carga de baterías">
+          <span class="ico">${ICONS.battery}</span>
+          <div class="mini-bar"><div style="width:${Math.round(p.batteryPct)}%"></div></div>
+          <span>${p.batteryCapacity > 0 ? `${Math.round(p.batteryPct)}%` : '—'}</span>
+        </div>
+      </div>
+
+      <div class="bar-group">
+        ${damaged > 0 ? `<button id="btn-repair-all" class="btn-danger-sm">${ICONS.wrench} Reparar (${damaged})</button>` : ''}
+        <button id="btn-speed" class="icon-btn ${this.sim.speedMultiplier === 2 ? 'active' : ''}" title="Velocidad (F)">${this.sim.speedMultiplier}×</button>
+        <button id="btn-pause" class="icon-btn ${this.sim.paused ? 'active warn' : ''}" title="Pausa (Espacio)">${this.sim.paused ? ICONS.play : ICONS.pause}</button>
+        <button id="btn-mute" class="icon-btn" title="Sonido">${this.sim.settings.muted ? ICONS.mute : ICONS.volume}</button>
+        <button id="btn-drawer" class="icon-btn ${this.drawerOpen ? 'active' : ''}" title="Panel lateral">${ICONS.panel}</button>
+      </div>
+    `;
+
+    this.topBarEl.querySelector('#btn-repair-all')?.addEventListener('click', () => {
+      const n = this.sim.repairAll();
+      if (n > 0) {
+        this.audio.playUpgrade();
+        this.notify({ kind: 'success', title: 'Reparado', message: `${n} estructura(s) reactivadas.` });
+      }
+      this.renderTopBar();
+    });
+    this.topBarEl.querySelector('#btn-speed')?.addEventListener('click', () => {
+      this.sim.speedMultiplier = this.sim.speedMultiplier === 1 ? 2 : 1;
+      this.audio.playClick();
+      this.renderTopBar();
+    });
+    this.topBarEl.querySelector('#btn-pause')?.addEventListener('click', () => {
+      this.sim.paused = !this.sim.paused;
+      this.audio.playClick();
+      this.renderTopBar();
+    });
+    this.topBarEl.querySelector('#btn-mute')?.addEventListener('click', () => {
+      this.sim.settings.muted = !this.sim.settings.muted;
+      this.audio.setConfig(this.sim.settings.muted, this.sim.settings.volume);
+      this.renderTopBar();
+    });
+    this.topBarEl.querySelector('#btn-drawer')?.addEventListener('click', () => {
+      this.drawerOpen = !this.drawerOpen;
+      this.audio.playClick();
+      this.renderDrawer();
+      this.renderTopBar();
+    });
+  }
+
+  private renderEventBanner(): void {
+    const ev = this.sim.events.state;
+    if (ev.type === 'none') {
+      this.eventBannerEl.classList.add('hidden');
+      return;
+    }
+    this.eventBannerEl.classList.remove('hidden');
+    this.eventBannerEl.className = `event-banner ev-${ev.type}`;
+    this.eventBannerEl.innerHTML = `<strong>${ev.label}</strong><span>${Math.ceil(ev.timeLeft)} s</span>`;
+  }
+
+  private renderObjective(): void {
+    const def = this.sim.currentTierDef;
+    const totalRate = Math.round(this.statsSafeTotalRate());
+
+    if (this.objectiveCollapsed) {
+      this.objectiveEl.innerHTML = `
+        <button id="btn-toggle-obj" class="obj-collapsed-btn">
+          <span>Tier ${def.tier}: ${def.name}</span>
+          <span class="mono">${totalRate}/m</span>
+        </button>`;
+      this.objectiveEl.querySelector('#btn-toggle-obj')?.addEventListener('click', () => {
+        this.objectiveCollapsed = false;
+        this.renderObjective();
+      });
+      return;
+    }
+
+    const goalsHtml = def.goals
+      .map((g, i) => {
+        const prog = this.sim.getGoalProgress(i);
+        const pct = g.kind === 'rate'
+          ? Math.min(100, (((g.sustainSeconds ?? 10) - prog.sustainLeft) / (g.sustainSeconds ?? 10)) * 100)
+          : Math.min(100, (prog.current / prog.target) * 100);
+        const valText =
+          g.kind === 'rate'
+            ? `${Math.round(prog.current)}/${prog.target}/m${prog.done ? '' : ` · ${Math.ceil(prog.sustainLeft)}s`}`
+            : `${Math.floor(prog.current)} / ${prog.target}`;
+        return `
+          <div class="goal-row ${prog.done ? 'done' : ''}">
+            <div class="goal-top">
+              <span>${g.label}</span>
+              <span class="mono">${valText}</span>
+            </div>
+            <div class="goal-bar"><div style="width:${pct}%"></div></div>
+          </div>
+        `;
+      })
+      .join('');
+
+    this.objectiveEl.innerHTML = `
+      <div class="obj-head">
+        <div>
+          <div class="obj-tier">Tier ${def.tier} · ${def.name}</div>
+          <div class="obj-sub">${def.subtitle}</div>
+        </div>
+        <button id="btn-toggle-obj" class="mini-close" title="Contraer">−</button>
+      </div>
+      <div class="obj-goals">${goalsHtml}</div>
+      <div class="obj-foot">
+        <span>Flujo total: <strong class="mono">${totalRate} ítems/min</strong></span>
+        ${this.sim.beaconComplete ? '<span class="beacon-tag">Faro Completo</span>' : `<span class="reward-tag">+${def.rewardCredits} cr</span>`}
+      </div>
+    `;
+    this.objectiveEl.querySelector('#btn-toggle-obj')?.addEventListener('click', () => {
+      this.objectiveCollapsed = true;
+      this.renderObjective();
+    });
+  }
+
+  private statsSafeTotalRate(): number {
+    return this.sim.stats.getTotalRatePerMin(this.sim.simTime);
+  }
+
+  private renderDock(): void {
+    const categories: Array<{ id: BuildingCategory; label: string }> = [
+      { id: 'logistics', label: 'Logística' },
+      { id: 'production', label: 'Producción' },
+      { id: 'power', label: 'Energía' },
+      { id: 'advanced', label: 'Avanzado' },
+    ];
+
+    const items = BUILDABLE_ORDER.map((t) => BUILDINGS[t])
+      .filter((b) => b.category === this.category)
+      .sort((a, b) => a.unlockTier - b.unlockTier);
+
+    const tabsHtml = categories
+      .map((c) => {
+        const hasNew = BUILDABLE_ORDER.some((t) => BUILDINGS[t].category === c.id && BUILDINGS[t].unlockTier === this.sim.tier);
+        return `<button class="dock-tab ${this.category === c.id ? 'active' : ''}" data-cat="${c.id}">${c.label}${hasNew ? '<span class="new-pip"></span>' : ''}</button>`;
+      })
+      .join('');
+
+    const cardsHtml = items
+      .map((b) => {
+        const unlocked = this.sim.isBuildingUnlocked(b.type);
+        const active = this.builder.mode === 'build' && this.builder.selectedType === b.type;
+        const canAfford = this.sim.credits >= b.cost;
+        return `
+          <button class="build-btn ${active ? 'active' : ''} ${!unlocked ? 'locked' : ''} ${!canAfford && unlocked ? 'cant-afford' : ''}" data-b="${b.type}" title="${b.name}: ${b.description}">
+            <span class="b-swatch" style="background:${b.color}"></span>
+            <span class="b-name">${b.shortName}</span>
+            <span class="b-cost">${unlocked ? `${b.cost} cr` : `T${b.unlockTier}`}</span>
+            ${b.hotkey && unlocked ? `<span class="b-key">${b.hotkey}</span>` : ''}
+            ${b.upgradesFrom && unlocked ? `<span class="b-upg">↑</span>` : ''}
+          </button>
+        `;
+      })
+      .join('');
+
+    this.dockEl.innerHTML = `
+      <div class="dock-tabs">${tabsHtml}</div>
+      <div class="dock-row">
+        <div class="dock-items">${cardsHtml}</div>
+        <div class="dock-tools">
+          <button id="tool-rotate" class="tool-btn" title="Rotar (R)">${ICONS.rotate}<span>R</span></button>
+          <button id="tool-demolish" class="tool-btn ${this.builder.mode === 'demolish' ? 'active danger' : ''}" title="Demoler (X)">${ICONS.trash}<span>X</span></button>
+          <button id="tool-bp" class="tool-btn ${this.builder.mode === 'blueprint_select' ? 'active' : ''}" title="Capturar Blueprint (B)">${ICONS.blueprint}<span>B</span></button>
+          <button id="tool-undo" class="tool-btn ${this.sim.history.canUndo ? '' : 'dim'}" title="Deshacer (Ctrl+Z)">${ICONS.undo}</button>
+        </div>
+      </div>
+    `;
+
+    this.dockEl.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.category = btn.dataset.cat as BuildingCategory;
+        this.audio.playClick();
+        this.renderDock();
+      });
+    });
+
+    this.dockEl.querySelectorAll<HTMLButtonElement>('.build-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const type = btn.dataset.b as BuildingType;
+        if (!this.sim.isBuildingUnlocked(type)) {
+          this.audio.playError();
+          this.notify({
+            kind: 'info',
+            title: BUILDINGS[type].name,
+            message: `Se desbloquea al alcanzar el Tier ${BUILDINGS[type].unlockTier}.`,
+          });
+          return;
+        }
+        this.builder.selectBuilding(type);
+        this.renderDock();
+      });
+    });
+
+    this.dockEl.querySelector('#tool-rotate')?.addEventListener('click', () => this.builder.rotate());
+    this.dockEl.querySelector('#tool-demolish')?.addEventListener('click', () => {
+      this.builder.setMode(this.builder.mode === 'demolish' ? 'build' : 'demolish');
+      this.renderDock();
+    });
+    this.dockEl.querySelector('#tool-bp')?.addEventListener('click', () => {
+      this.builder.setMode(this.builder.mode === 'blueprint_select' ? 'build' : 'blueprint_select');
+      this.renderDock();
+    });
+    this.dockEl.querySelector('#tool-undo')?.addEventListener('click', () => {
+      if (this.sim.undo() > 0) this.audio.playRotate();
+      this.renderDock();
+    });
+  }
+
+  private renderDrawer(): void {
+    if (!this.drawerOpen) {
+      this.drawerEl.classList.add('hidden');
+      return;
+    }
+    this.drawerEl.classList.remove('hidden');
+    const tabs: Array<{ id: DrawerTab; label: string }> = [
+      { id: 'recipes', label: 'Recetas' },
+      { id: 'stats', label: 'Stats' },
+      { id: 'blueprints', label: 'Blueprints' },
+      { id: 'achievements', label: 'Logros' },
+      { id: 'prestige', label: 'Ascensión' },
+      { id: 'settings', label: 'Ajustes' },
+    ];
+    this.drawerEl.innerHTML = `
+      <div class="drawer-head">
+        <div class="drawer-tabs">
+          ${tabs.map((t) => `<button class="dr-tab ${this.drawerTab === t.id ? 'active' : ''}" data-tab="${t.id}">${t.label}</button>`).join('')}
+        </div>
+        <button id="drawer-close" class="mini-close">${ICONS.close}</button>
+      </div>
+      <div id="drawer-content" class="drawer-content"></div>
+    `;
+    this.drawerEl.querySelector('#drawer-close')?.addEventListener('click', () => {
+      this.drawerOpen = false;
+      this.renderDrawer();
+      this.renderTopBar();
+    });
+    this.drawerEl.querySelectorAll<HTMLButtonElement>('.dr-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.drawerTab = btn.dataset.tab as DrawerTab;
+        this.audio.playClick();
+        this.renderDrawer();
+      });
+    });
+    this.renderDrawerContent();
+  }
+
+  private renderDrawerContent(): void {
+    const content = this.drawerEl.querySelector('#drawer-content');
+    if (!content) return;
+
+    if (this.drawerTab === 'recipes') {
+      const machines = BUILDABLE_ORDER.map((t) => BUILDINGS[t]).filter((b) => b.recipe && b.type !== 'extractor' && b.type !== 'extractor_mk2');
+      content.innerHTML = `
+        <div class="dr-section-title">Ratios de Máquinas (por minuto al 100%)</div>
+        <div class="recipe-list">
+          ${machines
+            .map((m) => {
+              const r = getRecipeItemsPerMin(m.type);
+              const inStr = r.inputs.map((x) => `<span class="res-pill" style="--c:${RESOURCES[x.id].color}">${RESOURCES[x.id].shortName} ${x.perMin}/m</span>`).join(' ');
+              const outStr = r.outputs.map((x) => `<span class="res-pill" style="--c:${RESOURCES[x.id].color}">${RESOURCES[x.id].shortName} ${x.perMin}/m</span>`).join(' ');
+              return `<div class="recipe-card ${this.sim.isBuildingUnlocked(m.type) ? '' : 'dim'}">
+                <div class="rc-head"><strong>${m.name}</strong><span class="mono">${m.powerMW} MW</span></div>
+                <div class="rc-flow">${inStr} → ${outStr}</div>
+              </div>`;
+            })
+            .join('')}
+        </div>
+        <div class="dr-section-title" style="margin-top:14px">Recursos</div>
+        <div class="res-grid">
+          ${ALL_RESOURCES.map((id) => {
+            const r = RESOURCES[id];
+            return `<div class="res-item"><span class="dot" style="background:${r.color}"></span><div><strong>${r.shortName}</strong><small>${r.creditValue} cr</small></div></div>`;
+          }).join('')}
+        </div>
+      `;
+      return;
+    }
+
+    if (this.drawerTab === 'stats') {
+      const rates = this.sim.stats.getAllRatesPerMin(this.sim.simTime);
+      const hist = this.sim.stats.getPowerHistory();
+      const maxMW = Math.max(40, ...hist.generation, ...hist.consumption);
+      const toPath = (arr: number[]) =>
+        arr.length < 2
+          ? ''
+          : arr.map((v, i) => `${i === 0 ? 'M' : 'L'}${(i / (arr.length - 1)) * 280},${60 - (v / maxMW) * 54}`).join(' ');
+
+      content.innerHTML = `
+        <div class="dr-section-title">Ir a Isla</div>
+        <div class="island-jumps">
+          ${ISLANDS.map((isl) => {
+            const unlocked = this.sim.grid.isIslandUnlocked(isl.id);
+            const cx = (isl.minX + isl.maxX) / 2;
+            const cz = (isl.minZ + isl.maxZ) / 2;
+            return `<button class="jump-btn ${unlocked ? '' : 'dim'}" data-x="${cx}" data-z="${cz}">${isl.name}${unlocked ? '' : ` (T${isl.unlockTier})`}</button>`;
+          }).join('')}
+        </div>
+
+        <div class="dr-section-title" style="margin-top:12px">Red Eléctrica (MW)</div>
+        <svg class="sparkline" viewBox="0 0 280 64" preserveAspectRatio="none">
+          <path d="${toPath(hist.consumption)}" fill="none" stroke="#f59e0b" stroke-width="2" opacity="0.85"/>
+          <path d="${toPath(hist.generation)}" fill="none" stroke="#38bdf8" stroke-width="2"/>
+        </svg>
+        <div class="spark-legend"><span><i style="background:#38bdf8"></i>Generación</span><span><i style="background:#f59e0b"></i>Consumo</span></div>
+
+        <div class="dr-section-title" style="margin-top:12px">Entregas y Ritmo</div>
+        <div class="stat-rows">
+          ${ALL_RESOURCES.map((id) => {
+            const deliv = this.sim.lifetimeDelivered[id];
+            const rate = rates[id];
+            return `<div class="stat-row">
+              <span><i class="dot" style="background:${RESOURCES[id].color}"></i>${RESOURCES[id].shortName}</span>
+              <span class="mono">${deliv.toLocaleString('es-ES')}</span>
+              <span class="mono dim">${rate.toFixed(1)}/m</span>
+            </div>`;
+          }).join('')}
+        </div>
+      `;
+      content.querySelectorAll<HTMLButtonElement>('.jump-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.onFocusIsland?.(Number(btn.dataset.x), Number(btn.dataset.z), 16);
+          this.audio.playClick();
+        });
+      });
+      return;
+    }
+
+    if (this.drawerTab === 'blueprints') {
+      content.innerHTML = `
+        <div class="bp-actions-top">
+          <button id="bp-capture-btn" class="btn-primary">${ICONS.blueprint} Capturar área (B)</button>
+        </div>
+        <div class="dr-section-title">Librería (${this.sim.blueprints.length})</div>
+        <div class="bp-list">
+          ${this.sim.blueprints
+            .map(
+              (bp) => `<div class="bp-card">
+                <div><strong>${bp.name}</strong><small>${bp.count} piezas${bp.builtin ? ' · Preset' : ''}</small></div>
+                <div class="bp-btns">
+                  <button class="btn-xs" data-paste="${bp.id}">Pegar</button>
+                  <button class="btn-xs" data-copy="${bp.id}" title="Copiar AF2">${ICONS.copy}</button>
+                  ${bp.builtin ? '' : `<button class="btn-xs danger" data-del="${bp.id}">×</button>`}
+                </div>
+              </div>`,
+            )
+            .join('')}
+        </div>
+        <div class="dr-section-title" style="margin-top:14px">Importar Blueprint (AF2:...)</div>
+        <input id="bp-import-name" class="text-input" placeholder="Nombre del módulo" />
+        <textarea id="bp-import-code" class="code-box" placeholder="Pega código AF2:..."></textarea>
+        <button id="bp-import-btn" class="btn-ghost" style="width:100%;margin-top:6px">Importar</button>
+      `;
+      content.querySelector('#bp-capture-btn')?.addEventListener('click', () => {
+        this.builder.setMode('blueprint_select');
+        this.drawerOpen = false;
+        this.renderDrawer();
+        this.renderDock();
+        this.notify({ kind: 'info', title: 'Modo Blueprint', message: 'Arrastra sobre el asteroide para copiar un área.' });
+      });
+      content.querySelectorAll<HTMLButtonElement>('[data-paste]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const bp = this.sim.blueprints.find((b) => b.id === btn.dataset.paste);
+          if (!bp) return;
+          const entries = decodeBlueprint(bp.code);
+          if (!entries) return;
+          this.builder.startPasteBlueprint(entries);
+          this.drawerOpen = false;
+          this.renderDrawer();
+          this.notify({ kind: 'info', title: 'Pegar Blueprint', message: 'Haz clic en la grilla para colocarlo (R rota, Esc cancela).' });
+        });
+      });
+      content.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const bp = this.sim.blueprints.find((b) => b.id === btn.dataset.copy);
+          if (!bp) return;
+          void navigator.clipboard?.writeText(bp.code);
+          this.notify({ kind: 'success', title: 'Copiado', message: `Código de "${bp.name}" copiado.` });
+        });
+      });
+      content.querySelectorAll<HTMLButtonElement>('[data-del]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.sim.deleteBlueprint(btn.dataset.del!);
+          this.renderDrawerContent();
+          this.onSaveNow?.();
+        });
+      });
+      content.querySelector('#bp-import-btn')?.addEventListener('click', () => {
+        const name = (content.querySelector('#bp-import-name') as HTMLInputElement).value;
+        const code = (content.querySelector('#bp-import-code') as HTMLTextAreaElement).value;
+        const added = this.sim.importBlueprint(name || 'Importado', code);
+        if (added) {
+          this.audio.playUpgrade();
+          this.notify({ kind: 'success', title: 'Blueprint importado', message: `"${added.name}" añadido.` });
+          this.renderDrawerContent();
+          this.onSaveNow?.();
+        } else {
+          this.audio.playError();
+          this.notify({ kind: 'danger', title: 'Código inválido', message: 'Debe empezar por AF2: y ser válido.' });
+        }
+      });
+      return;
+    }
+
+    if (this.drawerTab === 'achievements') {
+      content.innerHTML = `
+        <div class="dr-section-title">Logros (${this.sim.achievements.size} / ${ACHIEVEMENTS.length})</div>
+        <div class="ach-list">
+          ${ACHIEVEMENTS.map((a) => {
+            const done = this.sim.achievements.has(a.id);
+            return `<div class="ach-card ${done ? 'done' : ''}">
+              <span class="ach-icon">${done ? ICONS.star : ICONS.lock}</span>
+              <div><strong>${a.name}</strong><small>${a.description}</small></div>
+            </div>`;
+          }).join('')}
+        </div>
+      `;
+      return;
+    }
+
+    if (this.drawerTab === 'prestige') {
+      const pending = this.sim.getPendingAetherCores();
+      content.innerHTML = `
+        <div class="prestige-box">
+          <div class="pr-stat"><span>Núcleos de Éter</span><strong class="amber">${this.sim.prestige.aetherCores}</strong></div>
+          <div class="pr-stat"><span>Ascensiones</span><strong>${this.sim.prestige.ascensions}</strong></div>
+          <p class="pr-desc">Reinicia el sector conservando todos tus <strong>Blueprints</strong>, <strong>Logros</strong> y mejoras permanentes.</p>
+          <button id="btn-ascend" class="btn-primary" ${pending < 1 ? 'disabled' : ''}>Ascender (+${pending} Éter)</button>
+        </div>
+        <div class="dr-section-title" style="margin-top:14px">Mejoras Permanentes</div>
+        <div class="upg-list">
+          ${PRESTIGE_UPGRADES.map((u) => {
+            const lv = this.sim.prestige.upgrades[u.id];
+            const cost = u.baseCost + lv;
+            const maxed = lv >= u.maxLevel;
+            const canBuy = !maxed && this.sim.prestige.aetherCores >= cost;
+            return `<div class="upg-card">
+              <div><strong>${u.name} <span class="mono">Nv.${lv}/${u.maxLevel}</span></strong><small>${u.description}</small></div>
+              <button class="btn-xs ${canBuy ? 'accent' : ''}" data-upg="${u.id}" ${canBuy ? '' : 'disabled'}>${maxed ? 'MAX' : `${cost} Éter`}</button>
+            </div>`;
+          }).join('')}
+        </div>
+      `;
+      content.querySelector('#btn-ascend')?.addEventListener('click', () => {
+        if (pending < 1) return;
+        if (confirm(`¿Ascender ahora y ganar +${pending} Núcleo(s) de Éter? Se reiniciarán los edificios pero conservarás tus Blueprints.`)) {
+          const gained = this.sim.ascend();
+          this.audio.playTierComplete();
+          this.notify({ kind: 'tier', title: '¡Ascensión completada!', message: `+${gained} Núcleos de Éter recibidos.` });
+          this.renderAll();
+          this.onSaveNow?.();
+        }
+      });
+      content.querySelectorAll<HTMLButtonElement>('[data-upg]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.upg as Parameters<Simulation['buyPrestigeUpgrade']>[0];
+          if (this.sim.buyPrestigeUpgrade(id)) {
+            this.audio.playUpgrade();
+            this.renderDrawerContent();
+            this.onSaveNow?.();
+          }
+        });
+      });
+      return;
+    }
+
+    if (this.drawerTab === 'settings') {
+      content.innerHTML = `
+        <div class="settings-list">
+          <label class="toggle-row">
+            <span>Gráficos altos (Bloom + Sombras)</span>
+            <input type="checkbox" id="set-hq" ${this.sim.settings.highQuality ? 'checked' : ''} />
+          </label>
+          <label class="toggle-row">
+            <span>Eventos de micrometeoritos</span>
+            <input type="checkbox" id="set-meteors" ${this.sim.settings.meteorEvents ? 'checked' : ''} />
+          </label>
+          <label class="range-row">
+            <span>Volumen SFX</span>
+            <input type="range" id="set-vol" min="0" max="1" step="0.05" value="${this.sim.settings.volume}" />
+          </label>
+        </div>
+        <div class="dr-section-title" style="margin-top:16px">Guardado Local</div>
+        <div class="save-btns">
+          <button id="set-save" class="btn-ghost">Guardar ahora</button>
+          <button id="set-export" class="btn-ghost">Exportar JSON</button>
+        </div>
+        <label class="field-label" style="margin-top:10px">Importar JSON
+          <textarea id="set-import-box" class="code-box" placeholder="Pega tu archivo JSON exportado..."></textarea>
+        </label>
+        <button id="set-import" class="btn-ghost" style="width:100%;margin-top:6px">Cargar JSON</button>
+        <button id="set-reset" class="btn-danger-sm" style="width:100%;margin-top:18px;justify-content:center">Reiniciar partida completa</button>
+      `;
+
+      content.querySelector('#set-hq')?.addEventListener('change', (e) => {
+        const val = (e.target as HTMLInputElement).checked;
+        this.sim.settings.highQuality = val;
+        this.onQualityChange?.(val);
+        this.onSaveNow?.();
+      });
+      content.querySelector('#set-meteors')?.addEventListener('change', (e) => {
+        this.sim.settings.meteorEvents = (e.target as HTMLInputElement).checked;
+        this.onSaveNow?.();
+      });
+      content.querySelector('#set-vol')?.addEventListener('input', (e) => {
+        const val = Number((e.target as HTMLInputElement).value);
+        this.sim.settings.volume = val;
+        this.audio.setConfig(this.sim.settings.muted, val);
+      });
+      content.querySelector('#set-save')?.addEventListener('click', () => {
+        this.onSaveNow?.();
+        this.notify({ kind: 'success', title: 'Guardado', message: 'Partida guardada en este navegador.' });
+      });
+      content.querySelector('#set-export')?.addEventListener('click', () => {
+        const json = exportSaveJson(this.sim.serialize());
+        void navigator.clipboard?.writeText(json);
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `astraforge-tier${this.sim.tier}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        this.notify({ kind: 'success', title: 'Exportado', message: 'JSON descargado y copiado al portapapeles.' });
+      });
+      content.querySelector('#set-import')?.addEventListener('click', () => {
+        const raw = (content.querySelector('#set-import-box') as HTMLTextAreaElement).value;
+        const parsed = parseSaveJson(raw);
+        if (!parsed) {
+          this.audio.playError();
+          this.notify({ kind: 'danger', title: 'JSON inválido', message: 'No se pudo leer el guardado.' });
+          return;
+        }
+        this.onApplyImportedSave?.(parsed);
+        this.notify({ kind: 'success', title: 'Partida cargada', message: `Tier ${parsed.tier} restaurado.` });
+        this.renderAll();
+      });
+      content.querySelector('#set-reset')?.addEventListener('click', () => {
+        if (confirm('¿Borrar todo el progreso, logros y upgrades permanentes?')) {
+          this.onResetSave?.();
+          this.renderAll();
+        }
+      });
+    }
+  }
+
+  private renderTooltip(): void {
+    const info = this.hoverInfo;
+    if (this.titleVisible || !info || !info.cell) {
+      this.tooltipEl.classList.add('hidden');
+      return;
+    }
+
+    const lines: string[] = [];
+    const isl = ISLANDS.find((i) => i.id === info.cell!.island);
+    const dep = info.cell.tempDeposit ?? info.cell.deposit;
+
+    if (info.building) {
+      const b = info.building;
+      const meta = BUILDINGS[b.type];
+      lines.push(`<strong>${meta.name}</strong>`);
+      if (b.damaged) lines.push(`<span class="tt-danger">Dañada — clic para reparar</span>`);
+      else if (b.status === 'low_power') lines.push(`<span class="tt-warn">Baja energía (${Math.round(b.efficiency * 100)}%)</span>`);
+      else if (b.status === 'no_fuel') lines.push(`<span class="tt-warn">Sin combustible (Refrigerante/Plasma)</span>`);
+      else if (b.status === 'no_edge') lines.push(`<span class="tt-danger">Requiere borde exterior</span>`);
+      else if (b.status === 'no_deposit') lines.push(`<span class="tt-warn">Sin depósito debajo</span>`);
+      if (b.edgeBonus) lines.push(`<span class="tt-ok">Bono de borde +25% MW</span>`);
+      if (b.overclockBoost) lines.push(`<span class="tt-warn">Overclock +50% vel.</span>`);
+      if (b.relayBoost) lines.push(`<span class="tt-cyan">Relé activo −20% MW</span>`);
+      if (b.type === 'filter' && b.filterResource) {
+        lines.push(`Filtra: <span style="color:${RESOURCES[b.filterResource].color}">${RESOURCES[b.filterResource].name}</span> (clic / E)`);
+      }
+      if (b.type === 'silo' && b.siloResource) {
+        lines.push(`Stock: ${b.siloCount}/100 ${RESOURCES[b.siloResource].shortName}`);
+      }
+      if (b.type === 'reactor') {
+        lines.push(`Combustible: ${Math.round(b.fuelTicks / 12)} s`);
+      }
+      if (info.isUpgrade) {
+        lines.push(`<span class="tt-cyan">Clic para mejorar a ${BUILDINGS[this.builder.selectedType].shortName}</span>`);
+      }
+    } else if (dep) {
+      lines.push(`<strong>Nodo: ${RESOURCES[dep].name}</strong>`);
+      if (info.cell.tempDeposit) lines.push(`<span class="tt-ok">Asteroide temporal (${Math.ceil(info.cell.tempDepositTicks / 12)} s)</span>`);
+    } else if (isl) {
+      lines.push(`<strong>${isl.name}</strong>`);
+      if (info.cell.isEdge) lines.push(`<span class="tt-dim">Borde · Solar +25% / Eyector OK</span>`);
+    }
+
+    if (info.reason && !info.canPlace && this.builder.mode === 'build' && !info.building) {
+      lines.push(`<span class="tt-danger">${info.reason}</span>`);
+    }
+
+    if (lines.length === 0) {
+      this.tooltipEl.classList.add('hidden');
+      return;
+    }
+
+    this.tooltipEl.innerHTML = lines.join('<br>');
+    this.tooltipEl.classList.remove('hidden');
+    const pad = 16;
+    const x = Math.min(window.innerWidth - 220, info.clientX + pad);
+    const y = Math.max(64, Math.min(window.innerHeight - 130, info.clientY - 12));
+    this.tooltipEl.style.left = `${x}px`;
+    this.tooltipEl.style.top = `${y}px`;
+  }
+}

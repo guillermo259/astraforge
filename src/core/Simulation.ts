@@ -1,0 +1,1282 @@
+import {
+  BRIDGE_MAX_SPAN,
+  BUILDINGS,
+  HUB_X,
+  HUB_Z,
+  ISLANDS,
+  PRESTIGE_UPGRADES,
+  RESOURCES,
+  SILO_CAPACITY,
+  TICK_DT,
+  TICK_RATE,
+  TIERS,
+  ACHIEVEMENTS,
+} from './Recipes.ts';
+import { Grid } from './Grid.ts';
+import { PowerNetwork } from './PowerNetwork.ts';
+import { StatsTracker } from './StatsTracker.ts';
+import { EventSystem } from './EventSystem.ts';
+import { CommandHistory } from './CommandHistory.ts';
+import { createBuiltinBlueprints, decodeBlueprint } from './Blueprint.ts';
+import { computeOfflineProgress } from './SaveSystem.ts';
+import {
+  ALL_RESOURCES,
+  DIR_DX,
+  DIR_DZ,
+  dirFromDelta,
+  oppositeDir,
+  rotateDirCCW,
+  rotateDirCW,
+} from './Types.ts';
+import type {
+  BlueprintEntry,
+  Building,
+  BuildingType,
+  Direction,
+  DroneFlight,
+  GameSettings,
+  OfflineReport,
+  PowerSummary,
+  PrestigeState,
+  PrestigeUpgradeDef,
+  ResourceId,
+  ResourceItem,
+  SaveDataV1,
+  SavedBlueprint,
+  SerializedBuilding,
+  SimCallbacks,
+  TierDef,
+} from './Types.ts';
+
+function emptyResourceRecord(): Record<ResourceId, number> {
+  const rec = {} as Record<ResourceId, number>;
+  for (const r of ALL_RESOURCES) rec[r] = 0;
+  return rec;
+}
+
+export class Simulation {
+  readonly grid = new Grid();
+  readonly power = new PowerNetwork();
+  readonly stats = new StatsTracker();
+  readonly events = new EventSystem();
+  readonly history = new CommandHistory();
+
+  simTick = 0;
+  simTime = 0;
+  dayCycleTime = 14; // Start in crisp bright morning light
+  totalPlayTime = 0;
+  credits = 180;
+  tier = 0;
+  beaconComplete = false;
+  goalSustainTimers: number[] = [];
+  lifetimeDelivered = emptyResourceRecord();
+  stockpile = emptyResourceRecord();
+  totalBuilt = 0;
+  paused = false;
+  speedMultiplier = 1;
+
+  achievements = new Set<string>();
+  blueprints: SavedBlueprint[] = createBuiltinBlueprints();
+  prestige: PrestigeState = {
+    ascensions: 0,
+    aetherCores: 0,
+    totalAetherEarned: 0,
+    upgrades: {
+      rail_speed: 0,
+      drill_speed: 0,
+      solar_yield: 0,
+      start_credits: 0,
+    },
+  };
+
+  settings: GameSettings = {
+    muted: false,
+    volume: 0.45,
+    highQuality: true,
+    meteorEvents: true,
+    cameraHintDismissed: false,
+  };
+
+  drones: DroneFlight[] = [];
+  powerSummary: PowerSummary;
+  offlineReport: OfflineReport | null = null;
+
+  private nextBuildingId = 1;
+  private nextItemId = 1;
+  private nextDroneId = 1;
+  private wasEclipseWithBattery = false;
+  private callbacks: SimCallbacks;
+
+  constructor(callbacks: SimCallbacks = {}) {
+    this.callbacks = callbacks;
+    this.grid.setUnlockedByTier(0);
+    this.seedStarterLayout();
+    this.goalSustainTimers = new Array(TIERS[0].goals.length).fill(0);
+    this.powerSummary = this.evaluatePower(0);
+  }
+
+  private seedStarterLayout(): void {
+    this.placeBuildingRaw(HUB_X, HUB_Z, 'hub', 0);
+    // Tiny welcoming hint: one iron extractor pointing toward the Hub so player instantly grasps the goal
+    this.placeBuildingRaw(-4, 0, 'extractor', 1);
+    this.placeBuildingRaw(-3, 0, 'rail', 1);
+  }
+
+  get currentTierDef(): TierDef {
+    return TIERS[Math.min(this.tier, TIERS.length - 1)];
+  }
+
+  get beaconStage(): number {
+    // 0..4 visual stages of the Orbital Beacon atop the Hub
+    let stage = 0;
+    if (this.lifetimeDelivered.plate >= 75) stage = 1;
+    if (stage >= 1 && this.lifetimeDelivered.circuit >= 110) stage = 2;
+    if (stage >= 2 && this.lifetimeDelivered.wafer >= 110) stage = 3;
+    if (stage >= 3 && this.lifetimeDelivered.starcore >= 25) stage = 4;
+    return stage;
+  }
+
+  get railSpeedMult(): number {
+    return 1 + this.prestige.upgrades.rail_speed * 0.18;
+  }
+
+  get drillSpeedMult(): number {
+    return 1 + this.prestige.upgrades.drill_speed * 0.2;
+  }
+
+  get solarPrestigeMult(): number {
+    return 1 + this.prestige.upgrades.solar_yield * 0.25;
+  }
+
+  isBuildingUnlocked(type: BuildingType): boolean {
+    return BUILDINGS[type].unlockTier <= this.tier;
+  }
+
+  private placeBuildingRaw(
+    x: number,
+    z: number,
+    type: BuildingType,
+    dir: Direction,
+    filterResource: ResourceId | null = null,
+  ): Building | null {
+    const cell = this.grid.getCell(x, z);
+    if (!cell) return null;
+
+    const b: Building = {
+      id: this.nextBuildingId++,
+      type,
+      x,
+      z,
+      dir,
+      inDir: null,
+      slots: [null, null],
+      inputBuffer: {},
+      outputQueue: [],
+      bridgeQueue: [],
+      siloResource: null,
+      siloCount: 0,
+      filterResource: filterResource ?? (type === 'filter' ? 'slag' : null),
+      moveAccum: 0,
+      craftProgress: 0,
+      rrIndex: 0,
+      fuelTicks: type === 'reactor' ? 28 * TICK_RATE : 0, // Friendly starter reserve
+      bridgeTarget: null,
+      bridgeSpan: 0,
+      damaged: false,
+      status: 'ok',
+      efficiency: 1,
+      edgeBonus: type === 'solar' && cell.isEdge,
+      relayBoost: false,
+      overclockBoost: false,
+      droneCooldown: 0,
+      processedCount: 0,
+    };
+
+    cell.building = b;
+    this.recomputeNeighborCurves(x, z);
+    this.recomputeBridges();
+    return b;
+  }
+
+  canPlace(x: number, z: number, type: BuildingType): { ok: boolean; reason?: string; upgrade?: boolean } {
+    if (!this.isBuildingUnlocked(type)) {
+      return { ok: false, reason: `Se desbloquea en Tier ${BUILDINGS[type].unlockTier}` };
+    }
+    const cell = this.grid.getCell(x, z);
+    if (!cell) return { ok: false, reason: 'Fuera del asteroide' };
+    if (!this.grid.isCellUnlocked(x, z)) {
+      const isl = ISLANDS.find((i) => i.id === cell.island);
+      return { ok: false, reason: `${isl?.name ?? 'Isla'} bloqueada (Tier ${isl?.unlockTier ?? '?'})` };
+    }
+
+    const meta = BUILDINGS[type];
+    const existing = cell.building;
+
+    if (existing) {
+      if (existing.type === type) return { ok: false, reason: 'Ya construido' };
+      // Allow in-place upgrade Mk.I -> Mk.II
+      if (meta.upgradesFrom && existing.type === meta.upgradesFrom) {
+        if (this.credits < meta.cost) return { ok: false, reason: `Faltan ${meta.cost - this.credits} cr` };
+        return { ok: true, upgrade: true };
+      }
+      return { ok: false, reason: 'Celda ocupada' };
+    }
+
+    if (this.credits < meta.cost) {
+      return { ok: false, reason: `Faltan ${meta.cost - this.credits} cr` };
+    }
+    return { ok: true };
+  }
+
+  placeBuilding(
+    x: number,
+    z: number,
+    type: BuildingType,
+    dir: Direction,
+    recordHistory = true,
+    filterResource: ResourceId | null = null,
+  ): { ok: boolean; upgraded?: boolean; building?: Building; reason?: string } {
+    const check = this.canPlace(x, z, type);
+    if (!check.ok) return { ok: false, reason: check.reason };
+
+    const cell = this.grid.getCell(x, z)!;
+    const prev = cell.building
+      ? { type: cell.building.type, dir: cell.building.dir, filterResource: cell.building.filterResource }
+      : null;
+
+    if (check.upgrade && cell.building) {
+      // Preserve items & facing direction when upgrading Mk.I -> Mk.II!
+      const b = cell.building;
+      this.credits -= BUILDINGS[type].cost;
+      b.type = type;
+      b.damaged = false;
+      this.unlockAchievement('mk2_upgrade');
+      if (recordHistory) {
+        this.history.record({ x, z, prev, next: { type, dir: b.dir, filterResource: b.filterResource } });
+      }
+      return { ok: true, upgraded: true, building: b };
+    }
+
+    this.credits -= BUILDINGS[type].cost;
+    const b = this.placeBuildingRaw(x, z, type, dir, filterResource)!;
+    this.totalBuilt++;
+
+    if (b.type === 'solar' && cell.isEdge) {
+      this.unlockAchievement('edge_solar');
+    }
+    if (b.type === 'recycler') {
+      this.unlockAchievement('zero_waste');
+    }
+    if (recordHistory) {
+      this.history.record({ x, z, prev, next: { type, dir, filterResource: b.filterResource } });
+    }
+    return { ok: true, building: b };
+  }
+
+  /** Smart rail curve update when dragging consecutive rails */
+  orientRailCurve(x: number, z: number, incomingDir: Direction | null, outgoingDir: Direction): void {
+    const b = this.grid.getCell(x, z)?.building;
+    if (!b || (b.type !== 'rail' && b.type !== 'rail_mk2')) return;
+    b.dir = outgoingDir;
+    b.inDir = incomingDir !== null && incomingDir !== outgoingDir ? oppositeDir(incomingDir) : null;
+  }
+
+  recomputeNeighborCurves(x: number, z: number): void {
+    const coords = [
+      [x, z],
+      [x + 1, z],
+      [x - 1, z],
+      [x, z + 1],
+      [x, z - 1],
+    ];
+    for (const [cx, cz] of coords) {
+      const b = this.grid.getCell(cx, cz)?.building;
+      if (!b || (b.type !== 'rail' && b.type !== 'rail_mk2')) continue;
+      const backDir = oppositeDir(b.dir);
+      const backNeighbor = this.grid.getNeighbor(cx, cz, backDir)?.building;
+      if (backNeighbor && this.doesBuildingOutputToward(backNeighbor, b.dir)) {
+        b.inDir = backDir;
+        continue;
+      }
+      // Check side feeds for automatic visual curve
+      const leftDir = rotateDirCCW(b.dir);
+      const rightDir = rotateDirCW(b.dir);
+      const leftB = this.grid.getNeighbor(cx, cz, leftDir)?.building;
+      const rightB = this.grid.getNeighbor(cx, cz, rightDir)?.building;
+      if (leftB && this.doesBuildingOutputToward(leftB, oppositeDir(leftDir))) {
+        b.inDir = leftDir;
+      } else if (rightB && this.doesBuildingOutputToward(rightB, oppositeDir(rightDir))) {
+        b.inDir = rightDir;
+      } else {
+        b.inDir = null;
+      }
+    }
+  }
+
+  private doesBuildingOutputToward(b: Building, travelDir: Direction): boolean {
+    if (b.type === 'hub' || b.type === 'vent' || b.type === 'solar' || b.type === 'battery' || b.type === 'relay' || b.type === 'shield' || b.type === 'overclocker') {
+      return false;
+    }
+    if (b.type === 'splitter') {
+      return travelDir !== oppositeDir(b.dir);
+    }
+    if (b.type === 'filter') {
+      return travelDir === b.dir || travelDir === rotateDirCW(b.dir);
+    }
+    return b.dir === travelDir;
+  }
+
+  recomputeBridges(): void {
+    const all = this.grid.getAllBuildings();
+    for (const b of all) {
+      if (b.type !== 'bridge') continue;
+      b.bridgeTarget = null;
+      b.bridgeSpan = 0;
+      const dx = DIR_DX[b.dir];
+      const dz = DIR_DZ[b.dir];
+      for (let dist = 1; dist <= BRIDGE_MAX_SPAN; dist++) {
+        const tx = b.x + dx * dist;
+        const tz = b.z + dz * dist;
+        const target = this.grid.getCell(tx, tz);
+        if (!target || !this.grid.isCellUnlocked(tx, tz)) continue;
+        if (target.building && target.building.type !== 'solar' && target.building.type !== 'battery' && target.building.type !== 'relay' && target.building.type !== 'shield' && target.building.type !== 'overclocker') {
+          b.bridgeTarget = { x: tx, z: tz };
+          b.bridgeSpan = dist;
+          break;
+        }
+      }
+    }
+  }
+
+  removeBuilding(x: number, z: number, recordHistory = true): boolean {
+    const cell = this.grid.getCell(x, z);
+    if (!cell?.building) return false;
+    const b = cell.building;
+    if (!BUILDINGS[b.type].removable) return false;
+
+    const prev = { type: b.type, dir: b.dir, filterResource: b.filterResource };
+    // 100% refund encourages joyful refactoring!
+    this.credits += BUILDINGS[b.type].cost;
+    cell.building = null;
+    this.recomputeNeighborCurves(x, z);
+    this.recomputeBridges();
+    if (recordHistory) {
+      this.history.record({ x, z, prev, next: null });
+    }
+    return true;
+  }
+
+  repairBuilding(x: number, z: number): boolean {
+    const b = this.grid.getCell(x, z)?.building;
+    if (!b || !b.damaged) return false;
+    b.damaged = false;
+    return true;
+  }
+
+  repairAll(): number {
+    let count = 0;
+    for (const b of this.grid.getAllBuildings()) {
+      if (b.damaged) {
+        b.damaged = false;
+        count++;
+      }
+    }
+    return count;
+  }
+
+  getDamagedCount(): number {
+    let n = 0;
+    for (const b of this.grid.getAllBuildings()) if (b.damaged) n++;
+    return n;
+  }
+
+  cycleFilterResource(x: number, z: number): ResourceId | null {
+    const b = this.grid.getCell(x, z)?.building;
+    if (!b || b.type !== 'filter') return null;
+    const idx = b.filterResource ? ALL_RESOURCES.indexOf(b.filterResource) : -1;
+    const next = ALL_RESOURCES[(idx + 1) % ALL_RESOURCES.length];
+    b.filterResource = next;
+    return next;
+  }
+
+  setFilterResource(x: number, z: number, resource: ResourceId): void {
+    const b = this.grid.getCell(x, z)?.building;
+    if (!b || b.type !== 'filter') return;
+    b.filterResource = resource;
+  }
+
+  rotateBuilding(x: number, z: number): boolean {
+    const b = this.grid.getCell(x, z)?.building;
+    if (!b || b.type === 'hub') return false;
+    b.dir = rotateDirCW(b.dir);
+    this.recomputeNeighborCurves(x, z);
+    this.recomputeBridges();
+    return true;
+  }
+
+  undo(): number {
+    const batch = this.history.popUndo();
+    if (!batch) return 0;
+    let applied = 0;
+    for (let i = batch.length - 1; i >= 0; i--) {
+      const entry = batch[i];
+      if (!entry.prev) {
+        if (this.removeBuilding(entry.x, entry.z, false)) applied++;
+      } else {
+        const cell = this.grid.getCell(entry.x, entry.z);
+        if (cell?.building && cell.building.type !== 'hub') {
+          this.credits += BUILDINGS[cell.building.type].cost;
+          cell.building = null;
+        }
+        const cost = BUILDINGS[entry.prev.type].cost;
+        if (this.credits >= cost && cell) {
+          this.credits -= cost;
+          this.placeBuildingRaw(entry.x, entry.z, entry.prev.type, entry.prev.dir, entry.prev.filterResource);
+          applied++;
+        }
+      }
+    }
+    return applied;
+  }
+
+  applyBlueprint(entries: BlueprintEntry[], originX: number, originZ: number): { placed: number; skipped: number } {
+    let placed = 0;
+    let skipped = 0;
+    this.history.beginBatch();
+    for (const e of entries) {
+      const res = this.placeBuilding(originX + e.dx, originZ + e.dz, e.type, e.dir, true, e.filterResource ?? null);
+      if (res.ok) placed++;
+      else skipped++;
+    }
+    this.history.endBatch();
+    if (placed > 0) this.unlockAchievement('blueprint_user');
+    return { placed, skipped };
+  }
+
+  saveBlueprint(name: string, code: string, count: number): SavedBlueprint {
+    const bp: SavedBlueprint = {
+      id: `bp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: name.trim() || 'Blueprint',
+      code,
+      createdAt: Date.now(),
+      count,
+    };
+    this.blueprints.push(bp);
+    this.unlockAchievement('blueprint_user');
+    return bp;
+  }
+
+  importBlueprint(name: string, code: string): SavedBlueprint | null {
+    const decoded = decodeBlueprint(code);
+    if (!decoded) return null;
+    return this.saveBlueprint(name, code.trim(), decoded.length);
+  }
+
+  deleteBlueprint(id: string): void {
+    this.blueprints = this.blueprints.filter((b) => b.id !== id || b.builtin);
+  }
+
+  private evaluatePower(dt: number): PowerSummary {
+    return this.power.evaluate(
+      this.grid.getAllBuildings(),
+      (x, z) => this.grid.getCell(x, z),
+      this.dayCycleTime,
+      dt,
+      this.events.isSolarFlare,
+      this.solarPrestigeMult,
+    );
+  }
+
+  private newItem(type: ResourceId, x: number, z: number, slot: number): ResourceItem {
+    return {
+      id: this.nextItemId++,
+      type,
+      prevX: x,
+      prevZ: z,
+      prevSlot: slot,
+      slot,
+      progress: 1,
+      movedTick: this.simTick,
+    };
+  }
+
+  step(): void {
+    if (this.paused) return;
+    const dt = TICK_DT;
+    this.simTick++;
+    this.simTime += dt;
+    this.dayCycleTime += dt;
+    this.totalPlayTime += dt;
+
+    // Update space events
+    this.events.tick(
+      dt,
+      this.tier,
+      this.grid,
+      this.settings.meteorEvents,
+      (ev) => this.callbacks.onNotify?.(ev),
+      (x, z) => {
+        this.unlockAchievement('shield_hero');
+        this.callbacks.onMeteorIntercept?.(x, z);
+      },
+      (x, z) => this.callbacks.onMeteorHit?.(x, z),
+    );
+    this.grid.tickTempDeposits();
+
+    // Evaluate power network
+    this.powerSummary = this.evaluatePower(dt);
+    this.stats.recordPowerSample(dt, this.powerSummary.generation, this.powerSummary.consumption);
+
+    // Track eclipse survival achievement
+    if (this.powerSummary.isEclipse && (this.powerSummary.batteryCapacity > 0 || this.powerSummary.reactorGeneration > 0)) {
+      this.wasEclipseWithBattery = true;
+    } else if (!this.powerSummary.isEclipse && this.wasEclipseWithBattery) {
+      this.wasEclipseWithBattery = false;
+      if (this.powerSummary.efficiency > 0.95) {
+        this.unlockAchievement('eclipse_survivor');
+      }
+    }
+
+    const buildings = this.grid.getAllBuildings();
+    const eff = this.powerSummary.efficiency;
+
+    // Sync prev coordinates on all items for smooth rendering interpolation
+    for (const b of buildings) {
+      for (let s = 0; s < 2; s++) {
+        const it = b.slots[s];
+        if (it) {
+          it.prevX = b.x;
+          it.prevZ = b.z;
+          it.prevSlot = s;
+        }
+      }
+      b.efficiency = b.damaged ? 0 : eff;
+    }
+
+    // 1. Update machines (fuel, crafting, extractors, vents, drones)
+    for (const b of buildings) {
+      this.tickMachine(b, dt);
+    }
+
+    // 2. Update bridges internal queues
+    for (const b of buildings) {
+      if (b.type === 'bridge' && !b.damaged) {
+        this.tickBridge(b);
+      }
+    }
+
+    // 3. Move items forward along belts, splitters, filters, mergers, silos
+    // Deterministic order: move front slots first into downstream cells, then internal slot 0 -> 1
+    for (const b of buildings) {
+      if (b.damaged) continue;
+      if (b.type === 'rail' || b.type === 'rail_mk2') {
+        this.tickBeltTransfer(b, eff);
+      } else if (b.type === 'splitter') {
+        this.tickSplitter(b);
+      } else if (b.type === 'filter') {
+        this.tickFilter(b);
+      } else if (b.type === 'merger') {
+        this.tickMerger(b);
+      } else if (b.type === 'silo') {
+        this.tickSilo(b);
+      }
+    }
+
+    // Internal back-to-front slide on rails
+    for (const b of buildings) {
+      if (b.damaged) continue;
+      if (b.type === 'rail' || b.type === 'rail_mk2') {
+        if (!b.slots[1] && b.slots[0] && b.slots[0].movedTick < this.simTick) {
+          b.slots[1] = b.slots[0];
+          b.slots[0] = null;
+          b.slots[1].slot = 1;
+          b.slots[1].movedTick = this.simTick;
+        }
+      }
+    }
+
+    // 4. Advance flying courier drones
+    for (let i = this.drones.length - 1; i >= 0; i--) {
+      const d = this.drones[i];
+      d.progress += dt / d.duration;
+      if (d.progress >= 1) {
+        this.deliverToHub(d.resource, d.amount, d.endX, d.endZ);
+        this.drones.splice(i, 1);
+      }
+    }
+
+    // 5. Refresh status badges
+    for (const b of buildings) {
+      b.status = this.computeBuildingStatus(b);
+    }
+
+    // 6. Check throughput achievement & contract progression
+    if (this.stats.getTotalRatePerMin(this.simTime) >= 60) {
+      this.unlockAchievement('speed_demon');
+    }
+    this.checkTierProgress(dt);
+  }
+
+  private getMachineSpeedMult(b: Building): number {
+    const meta = BUILDINGS[b.type];
+    let mult = (meta.drillSpeed ?? 1) * this.drillSpeedMult * b.efficiency;
+    if (b.overclockBoost) mult *= 1.5;
+    return mult;
+  }
+
+  private tickMachine(b: Building, dt: number): void {
+    if (b.damaged) return;
+
+    if (b.type === 'reactor') {
+      if (b.fuelTicks > 0) {
+        b.fuelTicks--;
+      }
+      // Pull coolant or plasma from inputBuffer to refuel
+      if (b.fuelTicks < 8 * TICK_RATE) {
+        if ((b.inputBuffer.plasma ?? 0) >= 1) {
+          b.inputBuffer.plasma = (b.inputBuffer.plasma ?? 0) - 1;
+          b.fuelTicks += 48 * TICK_RATE;
+          b.processedCount++;
+        } else if ((b.inputBuffer.coolant ?? 0) >= 1) {
+          b.inputBuffer.coolant = (b.inputBuffer.coolant ?? 0) - 1;
+          b.fuelTicks += 24 * TICK_RATE;
+          b.processedCount++;
+        }
+      }
+      return;
+    }
+
+    if (b.type === 'drone_pad') {
+      if (b.outputQueue.length > 0 || (b.siloResource && b.siloCount > 0)) {
+        b.droneCooldown -= dt * Math.max(0.25, b.efficiency);
+        if (b.siloResource && (b.siloCount >= 4 || (b.siloCount > 0 && b.droneCooldown <= 0))) {
+          const amount = Math.min(4, b.siloCount);
+          const res = b.siloResource;
+          b.siloCount -= amount;
+          if (b.siloCount === 0) b.siloResource = null;
+          b.droneCooldown = 7.5;
+          b.processedCount += amount;
+          this.drones.push({
+            id: this.nextDroneId++,
+            resource: res,
+            amount,
+            startX: b.x,
+            startZ: b.z,
+            endX: HUB_X,
+            endZ: HUB_Z,
+            progress: 0,
+            duration: Math.max(2.2, Math.hypot(b.x - HUB_X, b.z - HUB_Z) * 0.24),
+          });
+          this.unlockAchievement('sky_courier');
+        }
+      }
+      return;
+    }
+
+    const meta = BUILDINGS[b.type];
+
+    // Extractor
+    if (b.type === 'extractor' || b.type === 'extractor_mk2') {
+      const dep = this.grid.getDeposit(b.x, b.z);
+      if (!dep) return;
+      const craftTime = meta.recipe!.craftSeconds;
+      if (b.outputQueue.length < 2) {
+        b.craftProgress += dt * this.getMachineSpeedMult(b);
+        if (b.craftProgress >= craftTime) {
+          b.craftProgress -= craftTime;
+          b.outputQueue.push(dep);
+          b.processedCount++;
+        }
+      }
+      this.tryPushMachineOutput(b);
+      return;
+    }
+
+    // Vent (only works on edge!)
+    if (b.type === 'vent') {
+      const cell = this.grid.getCell(b.x, b.z);
+      if (!cell?.isEdge) return;
+      if (b.outputQueue.length > 0) {
+        b.outputQueue.shift();
+        b.processedCount++;
+      }
+      return;
+    }
+
+    // Recipe machines
+    if (!meta.recipe) return;
+    if (b.outputQueue.length < 2) {
+      const hasAll = Object.entries(meta.recipe.inputs).every(
+        ([res, amt]) => (b.inputBuffer[res as ResourceId] ?? 0) >= (amt ?? 0),
+      );
+      if (hasAll) {
+        b.craftProgress += dt * this.getMachineSpeedMult(b);
+        if (b.craftProgress >= meta.recipe.craftSeconds) {
+          b.craftProgress -= meta.recipe.craftSeconds;
+          for (const [res, amt] of Object.entries(meta.recipe.inputs)) {
+            b.inputBuffer[res as ResourceId] = (b.inputBuffer[res as ResourceId] ?? 0) - (amt ?? 0);
+          }
+          for (const [res, amt] of Object.entries(meta.recipe.outputs)) {
+            for (let k = 0; k < (amt ?? 0); k++) {
+              b.outputQueue.push(res as ResourceId);
+            }
+          }
+          b.processedCount++;
+        }
+      } else {
+        b.craftProgress = Math.max(0, b.craftProgress - dt * 0.5);
+      }
+    }
+    this.tryPushMachineOutput(b);
+  }
+
+  private tryPushMachineOutput(b: Building): void {
+    if (b.outputQueue.length === 0) return;
+    const res = b.outputQueue[0];
+    const target = this.grid.getNeighbor(b.x, b.z, b.dir)?.building;
+    if (target && this.tryAcceptItem(target, res, b.x, b.z, b.dir)) {
+      b.outputQueue.shift();
+    }
+  }
+
+  private tickBridge(b: Building): void {
+    const travelTicks = Math.max(2, b.bridgeSpan * 2);
+    for (const q of b.bridgeQueue) {
+      if (q.ticksLeft > 0) q.ticksLeft--;
+    }
+    if (b.bridgeQueue.length > 0 && b.bridgeQueue[0].ticksLeft <= 0 && b.bridgeTarget) {
+      const target = this.grid.getCell(b.bridgeTarget.x, b.bridgeTarget.z)?.building;
+      if (target && this.tryAcceptItem(target, b.bridgeQueue[0].type, b.x, b.z, b.dir)) {
+        b.bridgeQueue.shift();
+        b.processedCount++;
+      }
+    }
+    void travelTicks;
+  }
+
+  private tickBeltTransfer(b: Building, eff: number): void {
+    const baseSpeed = (BUILDINGS[b.type].railSpeed ?? 1) * this.railSpeedMult * Math.max(0.3, eff);
+    b.moveAccum += baseSpeed * 0.42; // Base ~5 cells/sec at 12Hz, Mk.II ~10 cells/sec
+    if (b.moveAccum < 1) return;
+    b.moveAccum -= 1;
+
+    const front = b.slots[1];
+    if (front && front.movedTick < this.simTick) {
+      const target = this.grid.getNeighbor(b.x, b.z, b.dir)?.building;
+      if (target && this.tryAcceptItem(target, front.type, b.x, b.z, b.dir)) {
+        b.slots[1] = null;
+        b.processedCount++;
+      }
+    }
+    if (!b.slots[1] && b.slots[0] && b.slots[0].movedTick < this.simTick) {
+      b.slots[1] = b.slots[0];
+      b.slots[0] = null;
+      b.slots[1].slot = 1;
+      b.slots[1].movedTick = this.simTick;
+    }
+  }
+
+  private tickSplitter(b: Building): void {
+    const item = b.slots[0] ?? b.slots[1];
+    if (!item || item.movedTick >= this.simTick) return;
+    const dirs: Direction[] = [b.dir, rotateDirCW(b.dir), rotateDirCCW(b.dir)];
+    for (let i = 0; i < 3; i++) {
+      const idx = (b.rrIndex + i) % 3;
+      const d = dirs[idx];
+      const target = this.grid.getNeighbor(b.x, b.z, d)?.building;
+      if (target && this.tryAcceptItem(target, item.type, b.x, b.z, d)) {
+        b.slots[0] = null;
+        b.slots[1] = null;
+        b.rrIndex = (idx + 1) % 3;
+        b.processedCount++;
+        return;
+      }
+    }
+  }
+
+  private tickFilter(b: Building): void {
+    const item = b.slots[0] ?? b.slots[1];
+    if (!item || item.movedTick >= this.simTick) return;
+    const match = b.filterResource !== null && item.type === b.filterResource;
+    const outDir = match ? rotateDirCW(b.dir) : b.dir;
+    const target = this.grid.getNeighbor(b.x, b.z, outDir)?.building;
+    if (target && this.tryAcceptItem(target, item.type, b.x, b.z, outDir)) {
+      b.slots[0] = null;
+      b.slots[1] = null;
+      b.processedCount++;
+    }
+  }
+
+  private tickMerger(b: Building): void {
+    const item = b.slots[0] ?? b.slots[1];
+    if (!item || item.movedTick >= this.simTick) return;
+    const target = this.grid.getNeighbor(b.x, b.z, b.dir)?.building;
+    if (target && this.tryAcceptItem(target, item.type, b.x, b.z, b.dir)) {
+      b.slots[0] = null;
+      b.slots[1] = null;
+      b.processedCount++;
+    }
+  }
+
+  private tickSilo(b: Building): void {
+    if (!b.siloResource || b.siloCount <= 0) return;
+    const target = this.grid.getNeighbor(b.x, b.z, b.dir)?.building;
+    if (target && this.tryAcceptItem(target, b.siloResource, b.x, b.z, b.dir)) {
+      b.siloCount--;
+      if (b.siloCount === 0) b.siloResource = null;
+      b.processedCount++;
+    }
+  }
+
+  tryAcceptItem(
+    target: Building,
+    resource: ResourceId,
+    fromX: number,
+    fromZ: number,
+    travelDir: Direction,
+  ): boolean {
+    if (target.damaged) return false;
+
+    if (target.type === 'hub') {
+      this.deliverToHub(resource, 1, fromX, fromZ);
+      target.processedCount++;
+      return true;
+    }
+
+    if (target.type === 'rail' || target.type === 'rail_mk2') {
+      if (target.slots[0]) return false;
+      const it = this.newItem(resource, target.x, target.z, 0);
+      it.prevX = fromX;
+      it.prevZ = fromZ;
+      it.prevSlot = 1;
+      it.movedTick = this.simTick;
+      target.slots[0] = it;
+      return true;
+    }
+
+    if (target.type === 'splitter' || target.type === 'filter' || target.type === 'merger') {
+      if (target.slots[0] || target.slots[1]) return false;
+      // Don't accept straight backwards into own output
+      if (travelDir === oppositeDir(target.dir) && target.type !== 'merger') return false;
+      const it = this.newItem(resource, target.x, target.z, 0);
+      it.prevX = fromX;
+      it.prevZ = fromZ;
+      it.prevSlot = 1;
+      it.movedTick = this.simTick;
+      target.slots[0] = it;
+      return true;
+    }
+
+    if (target.type === 'bridge') {
+      if (!target.bridgeTarget) return false;
+      if (target.bridgeQueue.length >= 4) return false;
+      target.bridgeQueue.push({
+        type: resource,
+        ticksLeft: Math.max(2, target.bridgeSpan * 2),
+      });
+      return true;
+    }
+
+    if (target.type === 'silo') {
+      if (target.siloCount >= SILO_CAPACITY) return false;
+      if (target.siloResource && target.siloResource !== resource) return false;
+      target.siloResource = resource;
+      target.siloCount++;
+      return true;
+    }
+
+    if (target.type === 'drone_pad') {
+      if (target.siloCount >= 16) return false;
+      if (target.siloResource && target.siloResource !== resource) return false;
+      target.siloResource = resource;
+      target.siloCount++;
+      return true;
+    }
+
+    if (target.type === 'vent') {
+      const cell = this.grid.getCell(target.x, target.z);
+      if (!cell?.isEdge) return false;
+      if (target.outputQueue.length >= 2) return false;
+      target.outputQueue.push(resource);
+      return true;
+    }
+
+    if (target.type === 'reactor') {
+      if (resource !== 'coolant' && resource !== 'plasma') return false;
+      const cur = target.inputBuffer[resource] ?? 0;
+      if (cur >= 6) return false;
+      target.inputBuffer[resource] = cur + 1;
+      return true;
+    }
+
+    // Recipe processing machines
+    const meta = BUILDINGS[target.type];
+    if (meta.recipe && resource in meta.recipe.inputs) {
+      const need = meta.recipe.inputs[resource] ?? 1;
+      const cur = target.inputBuffer[resource] ?? 0;
+      if (cur >= Math.max(4, need * 3)) return false;
+      target.inputBuffer[resource] = cur + 1;
+      return true;
+    }
+
+    return false;
+  }
+
+  private deliverToHub(resource: ResourceId, amount: number, worldX: number, worldZ: number): void {
+    this.lifetimeDelivered[resource] += amount;
+    this.stockpile[resource] += amount;
+    const credits = RESOURCES[resource].creditValue * amount;
+    this.credits += credits;
+    this.stats.recordDelivery(this.simTime, resource, amount);
+
+    if (resource === 'ingot') this.unlockAchievement('first_ingot');
+    if (resource === 'plate') this.unlockAchievement('first_plate');
+    if (resource === 'circuit') this.unlockAchievement('first_circuit');
+    if (resource === 'plasma') this.unlockAchievement('first_plasma');
+    if (resource === 'wafer') this.unlockAchievement('first_wafer');
+
+    this.callbacks.onHubDelivery?.({ resource, amount, worldX, worldZ, credits });
+  }
+
+  private computeBuildingStatus(b: Building): Building['status'] {
+    if (b.damaged) return 'damaged';
+    if (b.type === 'vent') {
+      return this.grid.getCell(b.x, b.z)?.isEdge ? 'ok' : 'no_edge';
+    }
+    if (b.type === 'extractor' || b.type === 'extractor_mk2') {
+      if (!this.grid.getDeposit(b.x, b.z)) return 'no_deposit';
+      if (b.efficiency < 0.5) return 'low_power';
+      if (b.outputQueue.length >= 2) return 'blocked';
+      return 'ok';
+    }
+    if (b.type === 'reactor') {
+      return b.fuelTicks > 0 ? 'ok' : 'no_fuel';
+    }
+    if (b.type === 'solar') {
+      return this.powerSummary.solarFactor > 0.05 ? 'ok' : 'idle';
+    }
+    if (b.type === 'battery' || b.type === 'hub' || b.type === 'relay' || b.type === 'overclocker' || b.type === 'shield') {
+      return b.efficiency < 0.5 && b.type !== 'hub' && b.type !== 'battery' ? 'low_power' : 'ok';
+    }
+    if (b.type === 'bridge') {
+      return b.bridgeTarget ? 'ok' : 'blocked';
+    }
+    const meta = BUILDINGS[b.type];
+    if (meta.recipe) {
+      if (b.efficiency < 0.5) return 'low_power';
+      if (b.outputQueue.length >= 2) return 'blocked';
+      const hasAll = Object.entries(meta.recipe.inputs).every(
+        ([res, amt]) => (b.inputBuffer[res as ResourceId] ?? 0) >= (amt ?? 0),
+      );
+      return hasAll ? 'ok' : 'idle';
+    }
+    return 'ok';
+  }
+
+  getGoalProgress(goalIndex: number): { current: number; target: number; done: boolean; sustainLeft: number } {
+    const def = this.currentTierDef;
+    const goal = def.goals[goalIndex];
+    if (!goal) return { current: 0, target: 1, done: true, sustainLeft: 0 };
+
+    if (goal.kind === 'deliver' && goal.resource) {
+      const current = this.lifetimeDelivered[goal.resource];
+      return { current, target: goal.target, done: current >= goal.target, sustainLeft: 0 };
+    }
+    if (goal.kind === 'build' && goal.building) {
+      const current = this.grid.getAllBuildings().filter((b) => b.type === goal.building && !b.damaged).length;
+      return { current, target: goal.target, done: current >= goal.target, sustainLeft: 0 };
+    }
+    if (goal.kind === 'rate' && goal.resource) {
+      const rate = this.stats.getRatePerMin(this.simTime, goal.resource);
+      const held = this.goalSustainTimers[goalIndex] ?? 0;
+      const needed = goal.sustainSeconds ?? 10;
+      return {
+        current: rate,
+        target: goal.target,
+        done: held >= needed,
+        sustainLeft: Math.max(0, needed - held),
+      };
+    }
+    return { current: 0, target: goal.target, done: false, sustainLeft: 0 };
+  }
+
+  private checkTierProgress(dt: number): void {
+    const def = this.currentTierDef;
+    if (this.goalSustainTimers.length !== def.goals.length) {
+      this.goalSustainTimers = new Array(def.goals.length).fill(0);
+    }
+
+    let allDone = true;
+    for (let i = 0; i < def.goals.length; i++) {
+      const g = def.goals[i];
+      if (g.kind === 'rate' && g.resource) {
+        const rate = this.stats.getRatePerMin(this.simTime, g.resource);
+        if (rate >= g.target) {
+          this.goalSustainTimers[i] = Math.min(g.sustainSeconds ?? 10, (this.goalSustainTimers[i] ?? 0) + dt);
+        } else {
+          this.goalSustainTimers[i] = Math.max(0, (this.goalSustainTimers[i] ?? 0) - dt * 0.6);
+        }
+      }
+      if (!this.getGoalProgress(i).done) {
+        allDone = false;
+      }
+    }
+
+    if (allDone) {
+      if (this.tier < TIERS.length - 1) {
+        this.credits += def.rewardCredits;
+        this.tier++;
+        const nextDef = this.currentTierDef;
+        if (nextDef.unlocksIsland) {
+          this.grid.unlockIsland(nextDef.unlocksIsland);
+        }
+        this.goalSustainTimers = new Array(nextDef.goals.length).fill(0);
+        this.recomputeBridges();
+        this.callbacks.onTierComplete?.(def);
+      } else if (!this.beaconComplete) {
+        this.beaconComplete = true;
+        this.credits += def.rewardCredits;
+        this.unlockAchievement('beacon_lit');
+        this.callbacks.onBeaconComplete?.();
+      }
+    }
+  }
+
+  unlockAchievement(id: string): void {
+    if (this.achievements.has(id)) return;
+    const def = ACHIEVEMENTS.find((a) => a.id === id);
+    if (!def) return;
+    this.achievements.add(id);
+    this.callbacks.onAchievement?.(def);
+  }
+
+  getPendingAetherCores(): number {
+    const score =
+      (this.beaconComplete ? 4 : 0) +
+      this.tier * 0.7 +
+      Math.log10(1 + this.lifetimeDelivered.starcore * 8 + this.lifetimeDelivered.wafer * 2 + this.lifetimeDelivered.plasma * 0.6);
+    return Math.max(0, Math.floor(score));
+  }
+
+  buyPrestigeUpgrade(id: PrestigeUpgradeDef['id']): boolean {
+    const def = PRESTIGE_UPGRADES.find((u) => u.id === id);
+    if (!def) return false;
+    const lv = this.prestige.upgrades[id];
+    if (lv >= def.maxLevel) return false;
+    const cost = def.baseCost + lv;
+    if (this.prestige.aetherCores < cost) return false;
+    this.prestige.aetherCores -= cost;
+    this.prestige.upgrades[id] = lv + 1;
+    return true;
+  }
+
+  ascend(): number {
+    const gain = Math.max(1, this.getPendingAetherCores());
+    this.prestige.ascensions++;
+    this.prestige.aetherCores += gain;
+    this.prestige.totalAetherEarned += gain;
+    this.unlockAchievement('first_ascension');
+
+    // Reset sector while preserving blueprints, achievements, and prestige upgrades!
+    this.grid.clearBuildings();
+    this.grid.setUnlockedByTier(0);
+    this.drones = [];
+    this.events.reset();
+    this.stats.reset();
+    this.history.clear();
+    this.power.batteryStored = 0;
+
+    this.simTick = 0;
+    this.simTime = 0;
+    this.dayCycleTime = 14;
+    this.tier = 0;
+    this.beaconComplete = false;
+    this.credits = 200 + this.prestige.upgrades.start_credits * 250;
+    this.lifetimeDelivered = emptyResourceRecord();
+    this.stockpile = emptyResourceRecord();
+    this.goalSustainTimers = new Array(TIERS[0].goals.length).fill(0);
+
+    this.seedStarterLayout();
+    this.powerSummary = this.evaluatePower(0);
+    return gain;
+  }
+
+  /** Helper for drag-to-build rail orientation between last cell and new cell */
+  getDragDirection(fromX: number, fromZ: number, toX: number, toZ: number): Direction | null {
+    return dirFromDelta(toX - fromX, toZ - fromZ);
+  }
+
+  serialize(): SaveDataV1 {
+    const buildings: SerializedBuilding[] = [];
+    for (const b of this.grid.getAllBuildings()) {
+      const sb: SerializedBuilding = {
+        x: b.x,
+        z: b.z,
+        type: b.type,
+        dir: b.dir,
+      };
+      if (b.damaged) sb.damaged = true;
+      if (b.rrIndex) sb.rrIndex = b.rrIndex;
+      if (b.fuelTicks > 0) sb.fuelTicks = b.fuelTicks;
+      if (b.processedCount > 0) sb.processedCount = b.processedCount;
+      if (b.filterResource) sb.filterResource = b.filterResource;
+      if (b.siloResource && b.siloCount > 0) {
+        sb.siloResource = b.siloResource;
+        sb.siloCount = b.siloCount;
+      }
+      if (Object.keys(b.inputBuffer).length > 0) sb.inputBuffer = { ...b.inputBuffer };
+      if (b.outputQueue.length > 0) sb.outputQueue = [...b.outputQueue];
+      if (b.slots[0] || b.slots[1]) {
+        sb.slots = [b.slots[0]?.type ?? null, b.slots[1]?.type ?? null];
+      }
+      buildings.push(sb);
+    }
+
+    return {
+      schemaVersion: 2,
+      savedAt: Date.now(),
+      simTime: this.simTime,
+      dayCycleTime: this.dayCycleTime,
+      credits: this.credits,
+      tier: this.tier,
+      beaconComplete: this.beaconComplete,
+      goalSustainTimers: [...this.goalSustainTimers],
+      lifetimeDelivered: { ...this.lifetimeDelivered },
+      stockpile: { ...this.stockpile },
+      measuredRates: this.stats.getAllRatesPerMin(this.simTime),
+      lastEfficiency: this.powerSummary.efficiency,
+      batteryStored: this.power.batteryStored,
+      totalBuilt: this.totalBuilt,
+      totalPlayTime: this.totalPlayTime,
+      achievements: Array.from(this.achievements),
+      prestige: {
+        ascensions: this.prestige.ascensions,
+        aetherCores: this.prestige.aetherCores,
+        totalAetherEarned: this.prestige.totalAetherEarned,
+        upgrades: { ...this.prestige.upgrades },
+      },
+      blueprints: this.blueprints.filter((b) => !b.builtin),
+      buildings,
+      settings: { ...this.settings },
+    };
+  }
+
+  hydrate(save: SaveDataV1, applyOffline = true): OfflineReport | null {
+    this.grid.clearBuildings();
+    this.drones = [];
+    this.events.reset();
+    this.stats.reset();
+    this.history.clear();
+
+    this.simTime = save.simTime ?? 0;
+    this.dayCycleTime = save.dayCycleTime ?? 14;
+    this.credits = save.credits ?? 180;
+    this.tier = Math.max(0, Math.min(TIERS.length - 1, save.tier ?? 0));
+    this.beaconComplete = Boolean(save.beaconComplete);
+    this.grid.setUnlockedByTier(this.tier);
+    this.goalSustainTimers = save.goalSustainTimers ?? new Array(this.currentTierDef.goals.length).fill(0);
+    this.lifetimeDelivered = { ...emptyResourceRecord(), ...save.lifetimeDelivered };
+    this.stockpile = { ...emptyResourceRecord(), ...save.stockpile };
+    this.totalBuilt = save.totalBuilt ?? 0;
+    this.totalPlayTime = save.totalPlayTime ?? 0;
+    this.power.batteryStored = save.batteryStored ?? 0;
+    this.achievements = new Set(save.achievements ?? []);
+    if (save.prestige) {
+      this.prestige = {
+        ascensions: save.prestige.ascensions ?? 0,
+        aetherCores: save.prestige.aetherCores ?? 0,
+        totalAetherEarned: save.prestige.totalAetherEarned ?? 0,
+        upgrades: {
+          rail_speed: save.prestige.upgrades?.rail_speed ?? 0,
+          drill_speed: save.prestige.upgrades?.drill_speed ?? 0,
+          solar_yield: save.prestige.upgrades?.solar_yield ?? 0,
+          start_credits: save.prestige.upgrades?.start_credits ?? 0,
+        },
+      };
+    }
+    this.settings = { ...this.settings, ...save.settings };
+    this.blueprints = [
+      ...createBuiltinBlueprints(),
+      ...(save.blueprints ?? []).filter((b) => !b.builtin),
+    ];
+
+    let hasHub = false;
+    for (const sb of save.buildings) {
+      if (!(sb.type in BUILDINGS)) continue;
+      const b = this.placeBuildingRaw(sb.x, sb.z, sb.type, sb.dir, sb.filterResource ?? null);
+      if (!b) continue;
+      if (b.type === 'hub') hasHub = true;
+      b.damaged = Boolean(sb.damaged);
+      b.rrIndex = sb.rrIndex ?? 0;
+      if (typeof sb.fuelTicks === 'number') b.fuelTicks = sb.fuelTicks;
+      b.processedCount = sb.processedCount ?? 0;
+      if (sb.siloResource && sb.siloCount) {
+        b.siloResource = sb.siloResource;
+        b.siloCount = sb.siloCount;
+      }
+      if (sb.inputBuffer) b.inputBuffer = { ...sb.inputBuffer };
+      if (sb.outputQueue) b.outputQueue = [...sb.outputQueue];
+      if (sb.slots) {
+        if (sb.slots[0]) b.slots[0] = this.newItem(sb.slots[0], b.x, b.z, 0);
+        if (sb.slots[1]) b.slots[1] = this.newItem(sb.slots[1], b.x, b.z, 1);
+      }
+    }
+    if (!hasHub) this.placeBuildingRaw(HUB_X, HUB_Z, 'hub', 0);
+
+    this.recomputeBridges();
+    for (const b of this.grid.getAllBuildings()) {
+      this.recomputeNeighborCurves(b.x, b.z);
+    }
+
+    let report: OfflineReport | null = null;
+    if (applyOffline) {
+      report = computeOfflineProgress(save, Date.now());
+      if (report) {
+        this.credits += report.creditsGained;
+        for (const [res, amt] of Object.entries(report.gained)) {
+          if (!amt) continue;
+          this.lifetimeDelivered[res as ResourceId] += amt;
+          this.stockpile[res as ResourceId] += amt;
+        }
+        this.offlineReport = report;
+      }
+    }
+
+    this.powerSummary = this.evaluatePower(0);
+    return report;
+  }
+
+  getResourceColor(res: ResourceId): string {
+    return RESOURCES[res].color;
+  }
+
+  resetFull(): void {
+    this.grid.clearBuildings();
+    this.grid.setUnlockedByTier(0);
+    this.drones = [];
+    this.events.reset();
+    this.stats.reset();
+    this.history.clear();
+    this.power.batteryStored = 0;
+    this.simTick = 0;
+    this.simTime = 0;
+    this.dayCycleTime = 14;
+    this.totalPlayTime = 0;
+    this.credits = 180;
+    this.tier = 0;
+    this.beaconComplete = false;
+    this.lifetimeDelivered = emptyResourceRecord();
+    this.stockpile = emptyResourceRecord();
+    this.goalSustainTimers = new Array(TIERS[0].goals.length).fill(0);
+    this.achievements.clear();
+    this.prestige = {
+      ascensions: 0,
+      aetherCores: 0,
+      totalAetherEarned: 0,
+      upgrades: { rail_speed: 0, drill_speed: 0, solar_yield: 0, start_credits: 0 },
+    };
+    this.blueprints = createBuiltinBlueprints();
+    this.seedStarterLayout();
+    this.powerSummary = this.evaluatePower(0);
+  }
+}
