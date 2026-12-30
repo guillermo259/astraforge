@@ -325,4 +325,21 @@ describe('Astraforge Simulation', () => {
     expect(sim.beaconStage).toBe(4);
     expect(sim.ascend()).toBeGreaterThan(0);
   });
+
+  it('turns the new models on by default but keeps an explicit opt-out', () => {
+    expect(new Simulation().settings.lowPolyModels).toBe(true);
+
+    const older = new Simulation().serialize();
+    older.settings = { ...older.settings, lowPolyModels: undefined as never, kitModels: false } as never;
+    const upgraded = new Simulation();
+    upgraded.hydrate(older, false);
+    expect(upgraded.settings.lowPolyModels).toBe(true);
+
+    const optedOut = new Simulation();
+    optedOut.settings.lowPolyModels = false;
+    const reloaded = new Simulation();
+    reloaded.hydrate(optedOut.serialize(), false);
+    expect(reloaded.settings.lowPolyModels).toBe(false);
+  });
 });
+

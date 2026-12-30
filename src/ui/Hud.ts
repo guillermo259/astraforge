@@ -839,8 +839,8 @@ export class Hud {
             <input type="checkbox" id="set-hq" ${this.sim.settings.highQuality ? 'checked' : ''} />
           </label>
           <label class="toggle-row">
-            <span>Modelos 3D nuevos (prueba)</span>
-            <input type="checkbox" id="set-kit" ${this.sim.settings.kitModels ? 'checked' : ''} />
+            <span>Modelos 3D nuevos</span>
+            <input type="checkbox" id="set-kit" ${this.sim.settings.lowPolyModels ? 'checked' : ''} />
           </label>
           <label class="toggle-row">
             <span>Eventos de micrometeoritos</span>
@@ -870,8 +870,8 @@ export class Hud {
         this.onSaveNow?.();
       });
       content.querySelector('#set-kit')?.addEventListener('change', (e) => {
-        this.sim.settings.kitModels = (e.target as HTMLInputElement).checked;
-        this.onModelsChange?.(this.sim.settings.kitModels);
+        this.sim.settings.lowPolyModels = (e.target as HTMLInputElement).checked;
+        this.onModelsChange?.(this.sim.settings.lowPolyModels);
         this.onSaveNow?.();
       });
       content.querySelector('#set-meteors')?.addEventListener('change', (e) => {
