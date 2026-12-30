@@ -4,7 +4,9 @@ import {
   BUILDINGS,
   ISLANDS,
   PRESTIGE_UPGRADES,
+  REACTOR_FUEL_SECONDS,
   RESOURCES,
+  TEMP_DEPOSIT_SPEED,
   TIERS,
   getRecipeItemsPerMin,
 } from '../core/Recipes.ts';
@@ -13,6 +15,7 @@ import { decodeBlueprint } from '../core/Blueprints.ts';
 import { exportSaveJson, parseSaveJson } from '../core/SaveSystem.ts';
 import { ALL_RESOURCES } from '../core/Types.ts';
 import type {
+  Building,
   BuildingCategory,
   BuildingType,
   NotificationEvent,
@@ -22,6 +25,10 @@ import type {
 import type { Builder, HoverInfo } from '../input/Builder.ts';
 import type { SoundEngine } from '../audio/SoundEngine.ts';
 import { ICONS } from './Icons.ts';
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
 
 type DrawerTab = 'recipes' | 'stats' | 'blueprints' | 'achievements' | 'prestige' | 'settings';
 
@@ -33,6 +40,7 @@ export class Hud {
   private titleVisible = true;
   private hoverInfo: HoverInfo | null = null;
   private lastUiSync = 0;
+  private renderedHtml = new WeakMap<Element, string>();
 
   private titleEl!: HTMLElement;
   private topBarEl!: HTMLElement;
@@ -145,6 +153,23 @@ export class Hud {
     }
   }
 
+  /**
+   * Replaces an element's content only when it changed and nothing inside it is being
+   * pressed; swapping a button between mousedown and mouseup swallows the click.
+   * Returns true when new nodes were created and need listeners.
+   */
+  private setHtml(el: Element, html: string): boolean {
+    if (el.matches(':active') || this.renderedHtml.get(el) === html) return false;
+    this.renderedHtml.set(el, html);
+    el.innerHTML = html;
+    return true;
+  }
+
+  presentOfflineReport(report: OfflineReport): void {
+    if (this.titleVisible) this.sim.offlineReport = report;
+    else this.showOfflineModal(report);
+  }
+
   setHoverInfo(info: HoverInfo | null): void {
     this.hoverInfo = info;
     this.renderTooltip();
@@ -236,7 +261,7 @@ export class Hud {
       this.sim.saveBlueprint(nameInput.value, code, count);
       void navigator.clipboard?.writeText(code);
       this.closeModal();
-      this.notify({ kind: 'success', title: 'Blueprint guardado', message: `"${nameInput.value}" listo para pegar.` });
+      this.notify({ kind: 'success', title: 'Blueprint guardado', message: `"${escapeHtml(nameInput.value)}" listo para pegar.` });
       this.renderDrawer();
       this.onSaveNow?.();
     });
@@ -268,6 +293,8 @@ export class Hud {
     this.renderTopBar();
     this.renderObjective();
     this.renderEventBanner();
+    this.renderDock();
+    this.renderTooltip();
     if (this.drawerOpen && (this.drawerTab === 'stats' || this.drawerTab === 'prestige')) {
       this.renderDrawerContent();
     }
@@ -290,7 +317,7 @@ export class Hud {
     const mwClass = p.deficit ? 'stat-danger' : p.net >= 0 ? 'stat-ok' : 'stat-warn';
     const sunLabel = isEcl ? 'Eclipse' : this.sim.events.isSolarFlare ? 'Ráfaga ×2' : 'Sol';
 
-    this.topBarEl.innerHTML = `
+    const html = `
       <div class="bar-group">
         <span class="brand-chip">ASTRAFORGE</span>
         <div class="metric">
@@ -331,6 +358,7 @@ export class Hud {
         <button id="btn-drawer" class="icon-btn ${this.drawerOpen ? 'active' : ''}" title="Panel lateral">${ICONS.panel}</button>
       </div>
     `;
+    if (!this.setHtml(this.topBarEl, html)) return;
 
     this.topBarEl.querySelector('#btn-repair-all')?.addEventListener('click', () => {
       const n = this.sim.repairAll();
@@ -379,11 +407,12 @@ export class Hud {
     const totalRate = Math.round(this.statsSafeTotalRate());
 
     if (this.objectiveCollapsed) {
-      this.objectiveEl.innerHTML = `
+      const collapsed = `
         <button id="btn-toggle-obj" class="obj-collapsed-btn">
           <span>Tier ${def.tier}: ${def.name}</span>
           <span class="mono">${totalRate}/m</span>
         </button>`;
+      if (!this.setHtml(this.objectiveEl, collapsed)) return;
       this.objectiveEl.querySelector('#btn-toggle-obj')?.addEventListener('click', () => {
         this.objectiveCollapsed = false;
         this.renderObjective();
@@ -413,7 +442,7 @@ export class Hud {
       })
       .join('');
 
-    this.objectiveEl.innerHTML = `
+    const html = `
       <div class="obj-head">
         <div>
           <div class="obj-tier">Tier ${def.tier} · ${def.name}</div>
@@ -427,6 +456,7 @@ export class Hud {
         ${this.sim.beaconComplete ? '<span class="beacon-tag">Faro Completo</span>' : `<span class="reward-tag">+${def.rewardCredits} cr</span>`}
       </div>
     `;
+    if (!this.setHtml(this.objectiveEl, html)) return;
     this.objectiveEl.querySelector('#btn-toggle-obj')?.addEventListener('click', () => {
       this.objectiveCollapsed = true;
       this.renderObjective();
@@ -473,7 +503,7 @@ export class Hud {
       })
       .join('');
 
-    this.dockEl.innerHTML = `
+    const html = `
       <div class="dock-tabs">${tabsHtml}</div>
       <div class="dock-row">
         <div class="dock-items">${cardsHtml}</div>
@@ -485,6 +515,7 @@ export class Hud {
         </div>
       </div>
     `;
+    if (!this.setHtml(this.dockEl, html)) return;
 
     this.dockEl.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -569,21 +600,35 @@ export class Hud {
     if (!content) return;
 
     if (this.drawerTab === 'recipes') {
-      const machines = BUILDABLE_ORDER.map((t) => BUILDINGS[t]).filter((b) => b.recipe && b.type !== 'extractor' && b.type !== 'extractor_mk2');
+      const machines = BUILDABLE_ORDER.map((t) => BUILDINGS[t]).filter((b) => b.recipe && !b.drillSpeed);
+      const card = (type: BuildingType, flow: string) => {
+        const m = BUILDINGS[type];
+        const power = m.reactorMW ? `+${m.reactorMW}` : `${m.powerMW}`;
+        return `<div class="recipe-card ${this.sim.isBuildingUnlocked(type) ? '' : 'dim'}">
+          <div class="rc-head"><strong>${m.name}</strong><span class="mono">${power} MW</span></div>
+          <div class="rc-flow">${flow}</div>
+        </div>`;
+      };
+      const pill = (id: ResourceId, perMin: number) => `<span class="res-pill" style="--c:${RESOURCES[id].color}">${RESOURCES[id].shortName} ${perMin}/m</span>`;
+      const drills = (['extractor', 'extractor_mk2'] as const).map((type) => {
+        const m = BUILDINGS[type];
+        const perMin = Math.round((60 / m.recipe!.craftSeconds) * (m.drillSpeed ?? 1) * 10) / 10;
+        return card(type, `Nodo → <span class="res-pill">Mineral ${perMin}/m</span>`);
+      });
+      const reactor = card('reactor', `${pill('coolant', 60 / REACTOR_FUEL_SECONDS.coolant)} o ${pill('plasma', 60 / REACTOR_FUEL_SECONDS.plasma)}`);
       content.innerHTML = `
         <div class="dr-section-title">Ratios de Máquinas (por minuto al 100%)</div>
         <div class="recipe-list">
+          ${drills.join('')}
           ${machines
             .map((m) => {
               const r = getRecipeItemsPerMin(m.type);
-              const inStr = r.inputs.map((x) => `<span class="res-pill" style="--c:${RESOURCES[x.id].color}">${RESOURCES[x.id].shortName} ${x.perMin}/m</span>`).join(' ');
-              const outStr = r.outputs.map((x) => `<span class="res-pill" style="--c:${RESOURCES[x.id].color}">${RESOURCES[x.id].shortName} ${x.perMin}/m</span>`).join(' ');
-              return `<div class="recipe-card ${this.sim.isBuildingUnlocked(m.type) ? '' : 'dim'}">
-                <div class="rc-head"><strong>${m.name}</strong><span class="mono">${m.powerMW} MW</span></div>
-                <div class="rc-flow">${inStr} → ${outStr}</div>
-              </div>`;
+              const inStr = r.inputs.map((x) => pill(x.id, x.perMin)).join(' ');
+              const outStr = r.outputs.map((x) => pill(x.id, x.perMin)).join(' ');
+              return card(m.type, `${inStr} → ${outStr}`);
             })
             .join('')}
+          ${reactor}
         </div>
         <div class="dr-section-title" style="margin-top:14px">Recursos</div>
         <div class="res-grid">
@@ -605,7 +650,7 @@ export class Hud {
           ? ''
           : arr.map((v, i) => `${i === 0 ? 'M' : 'L'}${(i / (arr.length - 1)) * 280},${60 - (v / maxMW) * 54}`).join(' ');
 
-      content.innerHTML = `
+      const html = `
         <div class="dr-section-title">Ir a Isla</div>
         <div class="island-jumps">
           ${ISLANDS.map((isl) => {
@@ -636,6 +681,7 @@ export class Hud {
           }).join('')}
         </div>
       `;
+      if (!this.setHtml(content, html)) return;
       content.querySelectorAll<HTMLButtonElement>('.jump-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
           this.onFocusIsland?.(Number(btn.dataset.x), Number(btn.dataset.z), 16);
@@ -655,11 +701,11 @@ export class Hud {
           ${this.sim.blueprints
             .map(
               (bp) => `<div class="bp-card">
-                <div><strong>${bp.name}</strong><small>${bp.count} piezas${bp.builtin ? ' · Preset' : ''}</small></div>
+                <div><strong>${escapeHtml(bp.name)}</strong><small>${bp.count} piezas${bp.builtin ? ' · Preset' : ''}</small></div>
                 <div class="bp-btns">
-                  <button class="btn-xs" data-paste="${bp.id}">Pegar</button>
-                  <button class="btn-xs" data-copy="${bp.id}" title="Copiar AF2">${ICONS.copy}</button>
-                  ${bp.builtin ? '' : `<button class="btn-xs danger" data-del="${bp.id}">×</button>`}
+                  <button class="btn-xs" data-paste="${escapeHtml(bp.id)}">Pegar</button>
+                  <button class="btn-xs" data-copy="${escapeHtml(bp.id)}" title="Copiar AF2">${ICONS.copy}</button>
+                  ${bp.builtin ? '' : `<button class="btn-xs danger" data-del="${escapeHtml(bp.id)}">×</button>`}
                 </div>
               </div>`,
             )
@@ -694,7 +740,7 @@ export class Hud {
           const bp = this.sim.blueprints.find((b) => b.id === btn.dataset.copy);
           if (!bp) return;
           void navigator.clipboard?.writeText(bp.code);
-          this.notify({ kind: 'success', title: 'Copiado', message: `Código de "${bp.name}" copiado.` });
+          this.notify({ kind: 'success', title: 'Copiado', message: `Código de "${escapeHtml(bp.name)}" copiado.` });
         });
       });
       content.querySelectorAll<HTMLButtonElement>('[data-del]').forEach((btn) => {
@@ -710,7 +756,7 @@ export class Hud {
         const added = this.sim.importBlueprint(name || 'Importado', code);
         if (added) {
           this.audio.playUpgrade();
-          this.notify({ kind: 'success', title: 'Blueprint importado', message: `"${added.name}" añadido.` });
+          this.notify({ kind: 'success', title: 'Blueprint importado', message: `"${escapeHtml(added.name)}" añadido.` });
           this.renderDrawerContent();
           this.onSaveNow?.();
         } else {
@@ -739,12 +785,12 @@ export class Hud {
 
     if (this.drawerTab === 'prestige') {
       const pending = this.sim.getPendingAetherCores();
-      content.innerHTML = `
+      const html = `
         <div class="prestige-box">
           <div class="pr-stat"><span>Núcleos de Éter</span><strong class="amber">${this.sim.prestige.aetherCores}</strong></div>
           <div class="pr-stat"><span>Ascensiones</span><strong>${this.sim.prestige.ascensions}</strong></div>
           <p class="pr-desc">Reinicia el sector conservando todos tus <strong>Blueprints</strong>, <strong>Logros</strong> y mejoras permanentes.</p>
-          <button id="btn-ascend" class="btn-primary" ${pending < 1 ? 'disabled' : ''}>Ascender (+${pending} Éter)</button>
+          <button id="btn-ascend" class="btn-primary" ${pending < 1 ? 'disabled' : ''}>${this.sim.beaconComplete ? `Ascender (+${pending} Éter)` : 'Se abre al encender el Faro'}</button>
         </div>
         <div class="dr-section-title" style="margin-top:14px">Mejoras Permanentes</div>
         <div class="upg-list">
@@ -760,6 +806,7 @@ export class Hud {
           }).join('')}
         </div>
       `;
+      if (!this.setHtml(content, html)) return;
       content.querySelector('#btn-ascend')?.addEventListener('click', () => {
         if (pending < 1) return;
         if (confirm(`¿Ascender ahora y ganar +${pending} Núcleo(s) de Éter? Se reiniciarán los edificios pero conservarás tus Blueprints.`)) {
@@ -851,7 +898,7 @@ export class Hud {
           return;
         }
         this.onApplyImportedSave?.(parsed);
-        this.notify({ kind: 'success', title: 'Partida cargada', message: `Tier ${parsed.tier} restaurado.` });
+        this.notify({ kind: 'success', title: 'Partida cargada', message: `Tier ${this.sim.tier} restaurado.` });
         this.renderAll();
       });
       content.querySelector('#set-reset')?.addEventListener('click', () => {
@@ -860,6 +907,30 @@ export class Hud {
           this.renderAll();
         }
       });
+    }
+  }
+
+  private statusLine(b: Building): string {
+    const line = (kind: string, text: string) => `<span class="tt-${kind}">${text}</span>`;
+    const missing = () => this.sim.getMissingInputs(b).map((r) => RESOURCES[r].shortName).join(' + ');
+    if (b.damaged) return line('danger', 'Dañada: clic para reparar');
+    switch (b.status) {
+      case 'low_power':
+        return line('warn', `Sin energía suficiente (${Math.round(b.efficiency * 100)}%): añade Paneles, Baterías o un Reactor`);
+      case 'no_fuel':
+        return line('cyan', b.type === 'reactor' ? 'Sin combustible: tráele Refrigerante o Plasma' : `Falta ${missing()}`);
+      case 'blocked':
+        return line('danger', b.type === 'bridge'
+          ? 'Sin destino: pon un riel o máquina al frente (máx. 4 celdas)'
+          : 'Salida bloqueada: conecta o libera la celda del frente');
+      case 'no_edge':
+        return line('danger', 'Requiere borde exterior');
+      case 'no_deposit':
+        return line('danger', 'Sin depósito debajo');
+      case 'idle':
+        return BUILDINGS[b.type].recipe ? line('dim', `Esperando ${missing()}`) : '';
+      default:
+        return '';
     }
   }
 
@@ -874,15 +945,13 @@ export class Hud {
     const isl = ISLANDS.find((i) => i.id === info.cell!.island);
     const dep = info.cell.tempDeposit ?? info.cell.deposit;
 
-    if (info.building) {
-      const b = info.building;
+    // Read the cell live: the status changes while the pointer rests on it
+    const b = info.cell.building;
+    if (b) {
       const meta = BUILDINGS[b.type];
       lines.push(`<strong>${meta.name}</strong>`);
-      if (b.damaged) lines.push(`<span class="tt-danger">Dañada — clic para reparar</span>`);
-      else if (b.status === 'low_power') lines.push(`<span class="tt-warn">Baja energía (${Math.round(b.efficiency * 100)}%)</span>`);
-      else if (b.status === 'no_fuel') lines.push(`<span class="tt-warn">Sin combustible (Refrigerante/Plasma)</span>`);
-      else if (b.status === 'no_edge') lines.push(`<span class="tt-danger">Requiere borde exterior</span>`);
-      else if (b.status === 'no_deposit') lines.push(`<span class="tt-warn">Sin depósito debajo</span>`);
+      const status = this.statusLine(b);
+      if (status) lines.push(status);
       if (b.edgeBonus) lines.push(`<span class="tt-ok">Bono de borde +25% MW</span>`);
       if (b.overclockBoost) lines.push(`<span class="tt-warn">Overclock +50% vel.</span>`);
       if (b.relayBoost) lines.push(`<span class="tt-cyan">Relé activo −20% MW</span>`);
@@ -900,13 +969,13 @@ export class Hud {
       }
     } else if (dep) {
       lines.push(`<strong>Nodo: ${RESOURCES[dep].name}</strong>`);
-      if (info.cell.tempDeposit) lines.push(`<span class="tt-ok">Asteroide temporal (${Math.ceil(info.cell.tempDepositTicks / 12)} s)</span>`);
+      if (info.cell.tempDeposit) lines.push(`<span class="tt-ok">Asteroide temporal ×${TEMP_DEPOSIT_SPEED} (${Math.ceil(info.cell.tempDepositTicks / 12)} s)</span>`);
     } else if (isl) {
       lines.push(`<strong>${isl.name}</strong>`);
       if (info.cell.isEdge) lines.push(`<span class="tt-dim">Borde · Solar +25% / Eyector OK</span>`);
     }
 
-    if (info.reason && !info.canPlace && this.builder.mode === 'build' && !info.building) {
+    if (info.reason && !info.canPlace && this.builder.mode === 'build' && !b) {
       lines.push(`<span class="tt-danger">${info.reason}</span>`);
     }
 

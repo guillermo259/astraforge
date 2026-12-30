@@ -1080,6 +1080,7 @@ button {
 
 /* Hover Tooltip */
 .hover-tooltip {
+  max-width: 240px;
   position: fixed;
   pointer-events: none;
   padding: 7px 10px;

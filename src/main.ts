@@ -3,6 +3,7 @@ import './style.css';
 import { HUB_X, HUB_Z, RESOURCES, TICK_DT } from './core/Recipes.ts';
 import { Simulation } from './core/Simulation.ts';
 import { clearLocalSave, loadFromLocalStorage, saveToLocalStorage } from './core/SaveSystem.ts';
+import type { SaveDataV1 } from './core/Types.ts';
 import { SoundEngine } from './audio/SoundEngine.ts';
 import { SceneManager } from './render/SceneManager.ts';
 import { BuildingSync } from './render/BuildingSync.ts';
@@ -111,15 +112,23 @@ hud.onApplyImportedSave = (data) => {
 sceneMgr.setTitleMode(true);
 builder.setEnabled(false);
 
-// Auto-save every 15s and on page hide
+// Auto-save every 15s and when the tab is hidden
 let lastAutoSave = performance.now();
-window.addEventListener('visibilitychange', () => {
+let hiddenSnapshot: SaveDataV1 | null = null;
+document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
-    saveToLocalStorage(sim.serialize());
+    hiddenSnapshot = sim.serialize();
+    saveToLocalStorage(hiddenSnapshot);
+    return;
   }
+  // requestAnimationFrame stops in background tabs, so credit the time away like a reload does
+  const report = hiddenSnapshot && !sim.paused ? sim.applyOfflineProgress(hiddenSnapshot) : null;
+  hiddenSnapshot = null;
+  if (report) hud.presentOfflineReport(report);
 });
 window.addEventListener('pagehide', () => {
-  saveToLocalStorage(sim.serialize());
+  // A tab closed while hidden must keep the timestamp taken when it was hidden
+  if (document.visibilityState !== 'hidden') saveToLocalStorage(sim.serialize());
 });
 
 // Fixed-timestep simulation loop decoupled from Three.js render FPS
@@ -141,7 +150,8 @@ function animate(now: number): void {
     accumulator -= TICK_DT;
     steps++;
   }
-  const alpha = Math.min(1, accumulator / TICK_DT);
+  // While paused no tick happens, so interpolating would make items jitter
+  const alpha = sim.paused ? 1 : Math.min(1, accumulator / TICK_DT);
 
   builder.updatePan(rawDt, (dx, dz) => sceneMgr.panBy(dx, dz));
   sceneMgr.updateAtmosphere(rawDt, elapsed, sim.powerSummary, sim.events.isSolarFlare);

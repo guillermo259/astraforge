@@ -19,7 +19,8 @@ export class SceneManager {
   private rimLight: THREE.DirectionalLight;
   private starField: THREE.Points;
   private planetGroup = new THREE.Group();
-  private orbitingRocks: Array<{ mesh: THREE.Mesh; radius: number; speed: number; angle: number; y: number }> = [];
+  private orbitingRocks: Array<{ pose: THREE.Object3D; radius: number; speed: number; angle: number }> = [];
+  private rockMesh!: THREE.InstancedMesh;
   private highQuality = true;
   private shakeTime = 0;
   private shakeIntensity = 0;
@@ -45,7 +46,7 @@ export class SceneManager {
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     container.appendChild(this.renderer.domElement);
@@ -241,23 +242,18 @@ export class SceneManager {
       metalness: 0.1,
       flatShading: true,
     });
+    this.rockMesh = new THREE.InstancedMesh(geo, mat, 24);
+    this.rockMesh.frustumCulled = false;
+    this.scene.add(this.rockMesh);
     for (let i = 0; i < 24; i++) {
-      const m = new THREE.Mesh(geo, mat);
+      const pose = new THREE.Object3D();
       const scale = 0.4 + Math.random() * 1.4;
-      m.scale.set(scale, scale * 0.72, scale * 0.88);
+      pose.scale.set(scale, scale * 0.72, scale * 0.88);
       const radius = 22 + Math.random() * 24;
       const angle = Math.random() * Math.PI * 2;
-      const y = -7 - Math.random() * 12;
-      m.position.set(Math.cos(angle) * radius, y, Math.sin(angle) * radius);
-      m.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
-      this.scene.add(m);
-      this.orbitingRocks.push({
-        mesh: m,
-        radius,
-        speed: 0.015 + Math.random() * 0.03,
-        angle,
-        y,
-      });
+      pose.position.set(Math.cos(angle) * radius, -7 - Math.random() * 12, Math.sin(angle) * radius);
+      pose.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+      this.orbitingRocks.push({ pose, radius, speed: 0.015 + Math.random() * 0.03, angle });
     }
   }
 
@@ -278,7 +274,7 @@ export class SceneManager {
     this.hemiLight.intensity = 0.74 - ecl * 0.34;
     this.rimLight.intensity = 0.68 + ecl * 0.35;
 
-    const skyDay = new THREE.Color(solarFlare ? 0x101118 : 0x060b16);
+    const skyDay = new THREE.Color(solarFlare ? 0x2e2006 : 0x060b16);
     const skyEclipse = new THREE.Color(0x03050a);
     (this.scene.background as THREE.Color).copy(skyDay).lerp(skyEclipse, ecl);
     (this.scene.fog as THREE.FogExp2).color.copy(this.scene.background as THREE.Color);
@@ -286,13 +282,16 @@ export class SceneManager {
     this.starField.rotation.y = elapsed * 0.004;
     this.planetGroup.rotation.y = elapsed * 0.008;
 
-    for (const r of this.orbitingRocks) {
+    this.orbitingRocks.forEach((r, i) => {
       r.angle += r.speed * dt;
-      r.mesh.position.x = Math.cos(r.angle) * r.radius;
-      r.mesh.position.z = Math.sin(r.angle) * r.radius;
-      r.mesh.rotation.x += dt * 0.12;
-      r.mesh.rotation.y += dt * 0.08;
-    }
+      r.pose.position.x = Math.cos(r.angle) * r.radius;
+      r.pose.position.z = Math.sin(r.angle) * r.radius;
+      r.pose.rotation.x += dt * 0.12;
+      r.pose.rotation.y += dt * 0.08;
+      r.pose.updateMatrix();
+      this.rockMesh.setMatrixAt(i, r.pose.matrix);
+    });
+    this.rockMesh.instanceMatrix.needsUpdate = true;
 
     if (this.titleSpinActive) {
       this.controls.update();

@@ -1,8 +1,9 @@
 import * as THREE from 'three';
-import { HUB_X, HUB_Z, ISLANDS, RESOURCES, SILO_CAPACITY } from '../core/Recipes.ts';
+import { HUB_X, HUB_Z, ISLANDS, RESOURCES } from '../core/Recipes.ts';
 import type { Simulation } from '../core/Simulation.ts';
-import { dirToYaw } from '../core/Types.ts';
-import type { IslandId } from '../core/Types.ts';
+import type { Building, IslandId } from '../core/Types.ts';
+import { BuildingRenderer } from './BuildingRenderer.ts';
+import { disposeObject, mergeByMaterial } from './geometryBatching.ts';
 import {
   createBuildingMesh,
   createDepositMesh,
@@ -21,13 +22,16 @@ export class BuildingSync {
   private dronesGroup = new THREE.Group();
 
   private islandUnlockedCache = new Map<IslandId, boolean>();
-  private buildingMeshes = new Map<number, { refs: BuildingMeshRefs; type: string }>();
+  private buildings: BuildingRenderer;
+  private hub: BuildingMeshRefs;
   private tempDepositMeshes = new Map<string, THREE.Group>();
   private droneMeshes = new Map<number, THREE.Group>();
   private warningRings = new Map<number, THREE.Mesh>();
   private impactRings = new Map<number, THREE.Mesh>();
   private hubPulses: Array<{ mesh: THREE.Mesh; age: number }> = [];
   private linkRebuildCounter = 0;
+  private linkSignature = '';
+  private pulseGeometry = new THREE.RingGeometry(0.45, 0.62, 24);
 
   private sim: Simulation;
 
@@ -41,11 +45,18 @@ export class BuildingSync {
     scene.add(this.fxGroup);
     scene.add(this.dronesGroup);
 
+    this.buildings = new BuildingRenderer(this.buildingsGroup);
+    // The Hub is unique and has the monument stages, so it stays a regular mesh
+    this.hub = createBuildingMesh('hub');
+    this.hub.statusHalo.visible = false;
+    this.buildingsGroup.add(this.hub.group);
+
     this.rebuildIslands();
     this.rebuildStaticDeposits();
   }
 
   private rebuildIslands(): void {
+    disposeObject(this.islandsGroup);
     this.islandsGroup.clear();
     for (const isl of ISLANDS) {
       const unlocked = this.sim.grid.isIslandUnlocked(isl.id);
@@ -54,20 +65,26 @@ export class BuildingSync {
     }
   }
 
+  /** Deposits never change, so they are baked into one mesh per look */
   private rebuildStaticDeposits(): void {
-    this.depositsGroup.clear();
+    const source = new THREE.Group();
     for (const cell of this.sim.grid.cells.values()) {
       if (cell.deposit) {
         const m = createDepositMesh(cell.deposit, false);
         m.position.set(cell.x, 0, cell.z);
-        this.depositsGroup.add(m);
+        source.add(m);
       }
+    }
+    for (const part of mergeByMaterial(source)) {
+      const mesh = new THREE.Mesh(part.geometry, part.material);
+      mesh.castShadow = part.castShadow;
+      this.depositsGroup.add(mesh);
     }
   }
 
   triggerHubPulse(colorHex: number): void {
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.45, 0.62, 24),
+      this.pulseGeometry,
       new THREE.MeshBasicMaterial({
         color: colorHex,
         transparent: true,
@@ -110,117 +127,19 @@ export class BuildingSync {
     for (const [k, m] of this.tempDepositMeshes) {
       if (!activeTemp.has(k)) {
         this.tempDepositsGroup.remove(m);
+        disposeObject(m);
         this.tempDepositMeshes.delete(k);
       }
     }
 
-    // 3. Diff-sync buildings
+    // 3. Draw buildings from the current simulation state
     const allBuildings = this.sim.grid.getAllBuildings();
-    const aliveIds = new Set<number>();
-    const beaconStage = this.sim.beaconStage;
-
+    this.buildings.begin(elapsed);
     for (const b of allBuildings) {
-      aliveIds.add(b.id);
-      let entry = this.buildingMeshes.get(b.id);
-      if (!entry || entry.type !== b.type) {
-        if (entry) {
-          this.buildingsGroup.remove(entry.refs.group);
-        }
-        const refs = createBuildingMesh(b.type);
-        entry = { refs, type: b.type };
-        this.buildingMeshes.set(b.id, entry);
-        this.buildingsGroup.add(refs.group);
-      }
-
-      const { refs } = entry;
-      refs.group.position.set(b.x, 0, b.z);
-      refs.group.rotation.y = dirToYaw(b.dir);
-
-      // Animate parts based on activity
-      const running = !b.damaged && b.status === 'ok';
-      if (refs.spinner && running) {
-        const spd = b.type === 'extractor_mk2' ? 6.5 : b.type === 'starforge' ? 2.8 : 2.2;
-        refs.spinner.rotation.y += dt * spd * Math.max(0.3, b.efficiency) * (b.overclockBoost ? 1.5 : 1);
-      }
-      if (refs.spinner2 && running) {
-        refs.spinner2.rotation.x += dt * 1.6;
-        refs.spinner2.rotation.y -= dt * 1.2;
-      }
-      if (refs.piston) {
-        refs.piston.position.y = running ? 0.44 + Math.abs(Math.sin(elapsed * 4.2)) * 0.22 : 0.6;
-      }
-      if (b.type === 'silo' && refs.fillBar) {
-        const ratio = Math.max(0.02, b.siloCount / SILO_CAPACITY);
-        refs.fillBar.scale.y = ratio;
-        refs.fillBar.position.y = 0.16 + 0.35 * ratio;
-        if (b.siloResource) {
-          const mat = refs.fillBar.material as THREE.MeshStandardMaterial;
-          mat.color.setHex(RESOURCES[b.siloResource].hex);
-          mat.emissive.setHex(RESOURCES[b.siloResource].hex);
-        }
-      }
-      if (b.type === 'battery' && refs.fillBar) {
-        const pct = this.sim.powerSummary.batteryPct / 100;
-        refs.fillBar.scale.y = Math.max(0.08, pct);
-        refs.fillBar.position.y = 0.16 + 0.28 * Math.max(0.08, pct);
-        const mat = refs.fillBar.material as THREE.MeshStandardMaterial;
-        mat.emissiveIntensity = 0.45 + pct * 1.25;
-      }
-      if (b.type === 'solar' && refs.fillBar) {
-        const mat = refs.fillBar.material as THREE.MeshStandardMaterial;
-        if (b.edgeBonus) {
-          mat.color.setHex(0xfbbf24);
-          mat.emissive.setHex(0xf59e0b);
-        }
-        mat.emissiveIntensity = 0.2 + this.sim.powerSummary.solarFactor * 0.9;
-      }
-      if (b.type === 'reactor' && refs.fillBar) {
-        const mat = refs.fillBar.material as THREE.MeshStandardMaterial;
-        mat.emissiveIntensity = b.fuelTicks > 0 ? 1.5 + Math.sin(elapsed * 6) * 0.25 : 0.15;
-      }
-      if (b.type === 'filter' && refs.filterGem && b.filterResource) {
-        const mat = refs.filterGem.material as THREE.MeshStandardMaterial;
-        mat.color.setHex(RESOURCES[b.filterResource].hex);
-        mat.emissive.setHex(RESOURCES[b.filterResource].hex);
-      }
-      if (b.type === 'hub' && refs.beaconParts) {
-        refs.beaconParts.forEach((grp, idx) => {
-          grp.visible = beaconStage >= idx + 1;
-        });
-        if (refs.beaconBeam) {
-          const mat = refs.beaconBeam.material as THREE.MeshBasicMaterial;
-          mat.opacity = beaconStage >= 4 ? 0.18 + Math.sin(elapsed * 3) * 0.06 : 0;
-        }
-      }
-
-      // Status halo coloring
-      const haloMat = refs.statusHalo.material as THREE.MeshBasicMaterial;
-      if (b.damaged) {
-        haloMat.color.setHex(0xef4444);
-        haloMat.opacity = 0.55 + Math.sin(elapsed * 10) * 0.35;
-      } else if (b.status === 'low_power' || b.status === 'no_fuel') {
-        haloMat.color.setHex(0xf59e0b);
-        haloMat.opacity = 0.45 + Math.sin(elapsed * 5) * 0.25;
-      } else if (b.status === 'no_deposit' || b.status === 'no_edge') {
-        haloMat.color.setHex(0xef4444);
-        haloMat.opacity = 0.55;
-      } else if (b.status === 'blocked' && b.type !== 'bridge') {
-        haloMat.color.setHex(0xf97316);
-        haloMat.opacity = 0.35;
-      } else if (b.overclockBoost) {
-        haloMat.color.setHex(0xf43f5e);
-        haloMat.opacity = 0.25;
-      } else {
-        haloMat.opacity = 0;
-      }
+      if (b.type === 'hub') this.syncHub(b, dt, elapsed);
+      else this.buildings.add(b, dt, elapsed, this.sim.powerSummary);
     }
-
-    for (const [id, entry] of this.buildingMeshes) {
-      if (!aliveIds.has(id)) {
-        this.buildingsGroup.remove(entry.refs.group);
-        this.buildingMeshes.delete(id);
-      }
-    }
+    this.buildings.end();
 
     // 4. Rebuild bridge beams & relay energy arcs periodically
     this.linkRebuildCounter++;
@@ -265,21 +184,44 @@ export class BuildingSync {
       (p.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.85 * (1 - p.age / 0.55));
       if (p.age >= 0.55) {
         this.fxGroup.remove(p.mesh);
-        p.mesh.geometry.dispose();
         (p.mesh.material as THREE.Material).dispose();
         this.hubPulses.splice(i, 1);
       }
     }
   }
 
-  private rebuildLinks(allBuildings: ReturnType<Simulation['grid']['getAllBuildings']>): void {
-    while (this.linksGroup.children.length > 0) {
-      const obj = this.linksGroup.children[0] as THREE.Mesh | THREE.Line;
-      this.linksGroup.remove(obj);
-      obj.geometry?.dispose();
-      if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-      else obj.material?.dispose();
+  private syncHub(b: Building, dt: number, elapsed: number): void {
+    const { group, spinner, spinner2, beaconParts, beaconBeam } = this.hub;
+    group.position.set(b.x, 0, b.z);
+    if (b.status === 'ok') {
+      if (spinner) spinner.rotation.y += dt * 2.2 * Math.max(0.3, b.efficiency);
+      if (spinner2) {
+        spinner2.rotation.x += dt * 1.6;
+        spinner2.rotation.y -= dt * 1.2;
+      }
     }
+    const stage = this.sim.beaconStage;
+    beaconParts?.forEach((part, idx) => {
+      part.visible = stage >= idx + 1;
+    });
+    if (beaconBeam) {
+      const mat = beaconBeam.material as THREE.MeshBasicMaterial;
+      mat.opacity = stage >= 4 ? 0.18 + Math.sin(elapsed * 3) * 0.06 : 0;
+    }
+  }
+
+  private rebuildLinks(allBuildings: ReturnType<Simulation['grid']['getAllBuildings']>): void {
+    // Only rebuild the tube geometry when a bridge or relay actually changed
+    const bridges = allBuildings.filter((b) => b.type === 'bridge' && b.bridgeTarget);
+    const signature = JSON.stringify([
+      bridges.map((b) => [b.x, b.z, b.bridgeTarget]),
+      this.sim.powerSummary.relayLinks,
+    ]);
+    if (signature === this.linkSignature) return;
+    this.linkSignature = signature;
+
+    disposeObject(this.linksGroup);
+    this.linksGroup.clear();
 
     // Bridge magnetic tubes spanning gaps/islands
     for (const b of allBuildings) {

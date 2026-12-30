@@ -11,10 +11,15 @@ import {
   TICK_RATE,
   TIERS,
   ACHIEVEMENTS,
+  BELT_SUBSTEPS,
+  DRONE_BATCH_SIZE,
+  DRONE_BATCH_WAIT,
+  REACTOR_FUEL_SECONDS,
+  TEMP_DEPOSIT_SPEED,
 } from './Recipes.ts';
 import { Grid } from './Grid.ts';
 import { PowerNetwork } from './PowerNetwork.ts';
-import { StatsTracker } from './StatsTracker.ts';
+import { StatsTracker, WINDOW_SECONDS } from './StatsTracker.ts';
 import { EventSystem } from './EventSystem.ts';
 import { CommandHistory } from './CommandHistory.ts';
 import { createBuiltinBlueprints, decodeBlueprint } from './Blueprints.ts';
@@ -54,6 +59,21 @@ function emptyResourceRecord(): Record<ResourceId, number> {
   return rec;
 }
 
+function isResource(v: unknown): v is ResourceId {
+  return ALL_RESOURCES.includes(v as ResourceId);
+}
+
+/** Saves can be hand-edited or shared, so every numeric field is checked on load */
+function num(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function resourceRecord(source: Partial<Record<ResourceId, number>> | undefined): Record<ResourceId, number> {
+  const rec = emptyResourceRecord();
+  for (const r of ALL_RESOURCES) rec[r] = num(source?.[r]);
+  return rec;
+}
+
 export class Simulation {
   readonly grid = new Grid();
   readonly power = new PowerNetwork();
@@ -70,6 +90,7 @@ export class Simulation {
   beaconComplete = false;
   goalSustainTimers: number[] = [];
   lifetimeDelivered = emptyResourceRecord();
+  tierBaseline = emptyResourceRecord();
   stockpile = emptyResourceRecord();
   totalBuilt = 0;
   paused = false;
@@ -104,7 +125,12 @@ export class Simulation {
   private nextBuildingId = 1;
   private nextItemId = 1;
   private nextDroneId = 1;
+  /** Advances once per belt sub-step; items move at most once per stamp */
+  private stamp = 0;
   private wasEclipseWithBattery = false;
+  /** Rates from the loaded save, kept until the stats window refills */
+  private carriedRates = emptyResourceRecord();
+  private carriedRatesUntil = 0;
   private callbacks: SimCallbacks;
 
   constructor(callbacks: SimCallbacks = {}) {
@@ -128,12 +154,17 @@ export class Simulation {
 
   get beaconStage(): number {
     // 0..4 visual stages of the Orbital Beacon atop the Hub
-    let stage = 0;
-    if (this.lifetimeDelivered.plate >= 75) stage = 1;
-    if (stage >= 1 && this.lifetimeDelivered.circuit >= 110) stage = 2;
-    if (stage >= 2 && this.lifetimeDelivered.wafer >= 110) stage = 3;
-    if (stage >= 3 && this.lifetimeDelivered.starcore >= 25) stage = 4;
-    return stage;
+    if (this.beaconComplete) return 4;
+    if (this.tier < 2) return 0;
+    if (this.tier === 2) return this.isDeliveryGoalDone('plate') ? 1 : 0;
+    if (this.tier < TIERS.length - 1) return 1;
+    if (!this.isDeliveryGoalDone('circuit')) return 1;
+    return this.isDeliveryGoalDone('wafer') ? 3 : 2;
+  }
+
+  private isDeliveryGoalDone(resource: ResourceId): boolean {
+    const i = this.currentTierDef.goals.findIndex((g) => g.kind === 'deliver' && g.resource === resource);
+    return i >= 0 && this.getGoalProgress(i).done;
   }
 
   get railSpeedMult(): number {
@@ -190,6 +221,7 @@ export class Simulation {
       overclockBoost: false,
       droneCooldown: 0,
       processedCount: 0,
+      invested: BUILDINGS[type].cost,
     };
 
     cell.building = b;
@@ -241,13 +273,19 @@ export class Simulation {
 
     const cell = this.grid.getCell(x, z)!;
     const prev = cell.building
-      ? { type: cell.building.type, dir: cell.building.dir, filterResource: cell.building.filterResource }
+      ? {
+          type: cell.building.type,
+          dir: cell.building.dir,
+          filterResource: cell.building.filterResource,
+          invested: cell.building.invested,
+        }
       : null;
 
     if (check.upgrade && cell.building) {
       // Preserve items & facing direction when upgrading Mk.I -> Mk.II!
       const b = cell.building;
       this.credits -= BUILDINGS[type].cost;
+      b.invested += BUILDINGS[type].cost;
       b.type = type;
       b.damaged = false;
       this.unlockAchievement('mk2_upgrade');
@@ -274,11 +312,12 @@ export class Simulation {
   }
 
   /** Smart rail curve update when dragging consecutive rails */
-  orientRailCurve(x: number, z: number, incomingDir: Direction | null, outgoingDir: Direction): void {
+  orientRailCurve(x: number, z: number, outgoingDir: Direction): void {
     const b = this.grid.getCell(x, z)?.building;
     if (!b || (b.type !== 'rail' && b.type !== 'rail_mk2')) return;
     b.dir = outgoingDir;
-    b.inDir = incomingDir !== null && incomingDir !== outgoingDir ? oppositeDir(incomingDir) : null;
+    this.recomputeNeighborCurves(x, z);
+    this.recomputeBridges();
   }
 
   recomputeNeighborCurves(x: number, z: number): void {
@@ -314,7 +353,7 @@ export class Simulation {
   }
 
   private doesBuildingOutputToward(b: Building, travelDir: Direction): boolean {
-    if (b.type === 'hub' || b.type === 'vent' || b.type === 'solar' || b.type === 'battery' || b.type === 'relay' || b.type === 'shield' || b.type === 'overclocker') {
+    if (b.type === 'hub' || b.type === 'vent' || b.type === 'solar' || b.type === 'battery' || b.type === 'relay' || b.type === 'shield' || b.type === 'overclocker' || b.type === 'reactor' || b.type === 'drone_pad') {
       return false;
     }
     if (b.type === 'splitter') {
@@ -340,12 +379,24 @@ export class Simulation {
         const target = this.grid.getCell(tx, tz);
         if (!target || !this.grid.isCellUnlocked(tx, tz)) continue;
         if (target.building && target.building.type !== 'solar' && target.building.type !== 'battery' && target.building.type !== 'relay' && target.building.type !== 'shield' && target.building.type !== 'overclocker') {
-          b.bridgeTarget = { x: tx, z: tz };
-          b.bridgeSpan = dist;
-          break;
+          const crossing = this.isCrossingRail(target.building, b.dir);
+          // A crossing belt is only the target when nothing lies beyond it
+          if (!crossing || !b.bridgeTarget) {
+            b.bridgeTarget = { x: tx, z: tz };
+            b.bridgeSpan = dist;
+          }
+          if (!crossing) break;
         }
       }
     }
+  }
+
+  /** A belt running perpendicular to `dir` that is already fed from behind */
+  private isCrossingRail(b: Building, dir: Direction): boolean {
+    if (b.type !== 'rail' && b.type !== 'rail_mk2') return false;
+    if (b.dir === dir || b.dir === oppositeDir(dir)) return false;
+    const feeder = this.grid.getNeighbor(b.x, b.z, oppositeDir(b.dir))?.building;
+    return Boolean(feeder && this.doesBuildingOutputToward(feeder, b.dir));
   }
 
   removeBuilding(x: number, z: number, recordHistory = true): boolean {
@@ -354,9 +405,9 @@ export class Simulation {
     const b = cell.building;
     if (!BUILDINGS[b.type].removable) return false;
 
-    const prev = { type: b.type, dir: b.dir, filterResource: b.filterResource };
+    const prev = { type: b.type, dir: b.dir, filterResource: b.filterResource, invested: b.invested };
     // 100% refund encourages joyful refactoring!
-    this.credits += BUILDINGS[b.type].cost;
+    this.credits += b.invested;
     cell.building = null;
     this.recomputeNeighborCurves(x, z);
     this.recomputeBridges();
@@ -424,14 +475,24 @@ export class Simulation {
         if (this.removeBuilding(entry.x, entry.z, false)) applied++;
       } else {
         const cell = this.grid.getCell(entry.x, entry.z);
-        if (cell?.building && cell.building.type !== 'hub') {
-          this.credits += BUILDINGS[cell.building.type].cost;
+        const cur = cell?.building;
+        if (cur && BUILDINGS[cur.type].upgradesFrom === entry.prev.type) {
+          // Revert an upgrade in place so items on it survive
+          this.credits += cur.invested - entry.prev.invested;
+          cur.type = entry.prev.type;
+          cur.invested = entry.prev.invested;
+          applied++;
+          continue;
+        }
+        if (cell && cur && cur.type !== 'hub') {
+          this.credits += cur.invested;
           cell.building = null;
         }
-        const cost = BUILDINGS[entry.prev.type].cost;
+        const cost = entry.prev.invested;
         if (this.credits >= cost && cell) {
           this.credits -= cost;
-          this.placeBuildingRaw(entry.x, entry.z, entry.prev.type, entry.prev.dir, entry.prev.filterResource);
+          const b = this.placeBuildingRaw(entry.x, entry.z, entry.prev.type, entry.prev.dir, entry.prev.filterResource);
+          if (b) b.invested = cost;
           applied++;
         }
       }
@@ -496,7 +557,7 @@ export class Simulation {
       prevSlot: slot,
       slot,
       progress: 1,
-      movedTick: this.simTick,
+      movedTick: this.stamp,
     };
   }
 
@@ -504,6 +565,7 @@ export class Simulation {
     if (this.paused) return;
     const dt = TICK_DT;
     this.simTick++;
+    this.stamp = this.simTick * BELT_SUBSTEPS;
     this.simTime += dt;
     this.dayCycleTime += dt;
     this.totalPlayTime += dt;
@@ -566,33 +628,9 @@ export class Simulation {
     }
 
     // 3. Move items forward along belts, splitters, filters, mergers, silos
-    // Deterministic order: move front slots first into downstream cells, then internal slot 0 -> 1
-    for (const b of buildings) {
-      if (b.damaged) continue;
-      if (b.type === 'rail' || b.type === 'rail_mk2') {
-        this.tickBeltTransfer(b, eff);
-      } else if (b.type === 'splitter') {
-        this.tickSplitter(b);
-      } else if (b.type === 'filter') {
-        this.tickFilter(b);
-      } else if (b.type === 'merger') {
-        this.tickMerger(b);
-      } else if (b.type === 'silo') {
-        this.tickSilo(b);
-      }
-    }
-
-    // Internal back-to-front slide on rails
-    for (const b of buildings) {
-      if (b.damaged) continue;
-      if (b.type === 'rail' || b.type === 'rail_mk2') {
-        if (!b.slots[1] && b.slots[0] && b.slots[0].movedTick < this.simTick) {
-          b.slots[1] = b.slots[0];
-          b.slots[0] = null;
-          b.slots[1].slot = 1;
-          b.slots[1].movedTick = this.simTick;
-        }
-      }
+    for (let sub = 0; sub < BELT_SUBSTEPS; sub++) {
+      this.stamp = this.simTick * BELT_SUBSTEPS + sub;
+      this.tickTransport(buildings, eff);
     }
 
     // 4. Advance flying courier drones
@@ -617,10 +655,44 @@ export class Simulation {
     this.checkTierProgress(dt);
   }
 
+  private tickTransport(buildings: Building[], eff: number): void {
+    // Deterministic order: move front slots first into downstream cells, then internal slot 0 -> 1
+    for (const b of buildings) {
+      if (b.damaged) continue;
+      if (b.type === 'rail' || b.type === 'rail_mk2') {
+        this.tickBeltTransfer(b, eff);
+      } else if (b.type === 'splitter') {
+        this.tickSplitter(b);
+      } else if (b.type === 'filter') {
+        this.tickFilter(b);
+      } else if (b.type === 'merger') {
+        this.tickMerger(b);
+      } else if (b.type === 'silo') {
+        this.tickSilo(b);
+      }
+    }
+
+    // Internal back-to-front slide on rails
+    for (const b of buildings) {
+      if (b.damaged) continue;
+      if (b.type === 'rail' || b.type === 'rail_mk2') this.slideToFront(b);
+    }
+  }
+
+  private slideToFront(b: Building): void {
+    const back = b.slots[0];
+    if (b.slots[1] || !back || back.movedTick >= this.stamp) return;
+    back.slot = 1;
+    back.movedTick = this.stamp;
+    b.slots[1] = back;
+    b.slots[0] = null;
+  }
+
   private getMachineSpeedMult(b: Building): number {
     const meta = BUILDINGS[b.type];
     let mult = (meta.drillSpeed ?? 1) * this.drillSpeedMult * b.efficiency;
     if (b.overclockBoost) mult *= 1.5;
+    if (meta.drillSpeed && this.grid.getCell(b.x, b.z)?.tempDeposit) mult *= TEMP_DEPOSIT_SPEED;
     return mult;
   }
 
@@ -635,11 +707,11 @@ export class Simulation {
       if (b.fuelTicks < 8 * TICK_RATE) {
         if ((b.inputBuffer.plasma ?? 0) >= 1) {
           b.inputBuffer.plasma = (b.inputBuffer.plasma ?? 0) - 1;
-          b.fuelTicks += 48 * TICK_RATE;
+          b.fuelTicks += REACTOR_FUEL_SECONDS.plasma * TICK_RATE;
           b.processedCount++;
         } else if ((b.inputBuffer.coolant ?? 0) >= 1) {
           b.inputBuffer.coolant = (b.inputBuffer.coolant ?? 0) - 1;
-          b.fuelTicks += 24 * TICK_RATE;
+          b.fuelTicks += REACTOR_FUEL_SECONDS.coolant * TICK_RATE;
           b.processedCount++;
         }
       }
@@ -649,12 +721,12 @@ export class Simulation {
     if (b.type === 'drone_pad') {
       if (b.outputQueue.length > 0 || (b.siloResource && b.siloCount > 0)) {
         b.droneCooldown -= dt * Math.max(0.25, b.efficiency);
-        if (b.siloResource && (b.siloCount >= 4 || (b.siloCount > 0 && b.droneCooldown <= 0))) {
-          const amount = Math.min(4, b.siloCount);
+        if (b.siloResource && (b.siloCount >= DRONE_BATCH_SIZE || (b.siloCount > 0 && b.droneCooldown <= 0))) {
+          const amount = Math.min(DRONE_BATCH_SIZE, b.siloCount);
           const res = b.siloResource;
           b.siloCount -= amount;
           if (b.siloCount === 0) b.siloResource = null;
-          b.droneCooldown = 7.5;
+          b.droneCooldown = DRONE_BATCH_WAIT;
           b.processedCount += amount;
           this.drones.push({
             id: this.nextDroneId++,
@@ -756,34 +828,31 @@ export class Simulation {
 
   private tickBeltTransfer(b: Building, eff: number): void {
     const baseSpeed = (BUILDINGS[b.type].railSpeed ?? 1) * this.railSpeedMult * Math.max(0.3, eff);
-    b.moveAccum += baseSpeed * 0.42; // Base ~5 cells/sec at 12Hz, Mk.II ~10 cells/sec
+    b.moveAccum += (baseSpeed * 0.42) / BELT_SUBSTEPS; // Base ~5 cells/sec, Mk.II ~10 cells/sec
     if (b.moveAccum < 1) return;
     b.moveAccum -= 1;
 
     const front = b.slots[1];
-    if (front && front.movedTick < this.simTick) {
+    if (front && front.movedTick < this.stamp) {
       const target = this.grid.getNeighbor(b.x, b.z, b.dir)?.building;
       if (target && this.tryAcceptItem(target, front.type, b.x, b.z, b.dir)) {
         b.slots[1] = null;
         b.processedCount++;
       }
     }
-    if (!b.slots[1] && b.slots[0] && b.slots[0].movedTick < this.simTick) {
-      b.slots[1] = b.slots[0];
-      b.slots[0] = null;
-      b.slots[1].slot = 1;
-      b.slots[1].movedTick = this.simTick;
-    }
+    this.slideToFront(b);
   }
 
   private tickSplitter(b: Building): void {
     const item = b.slots[0] ?? b.slots[1];
-    if (!item || item.movedTick >= this.simTick) return;
+    if (!item || item.movedTick >= this.stamp) return;
     const dirs: Direction[] = [b.dir, rotateDirCW(b.dir), rotateDirCCW(b.dir)];
     for (let i = 0; i < 3; i++) {
       const idx = (b.rrIndex + i) % 3;
       const d = dirs[idx];
       const target = this.grid.getNeighbor(b.x, b.z, d)?.building;
+      // Never push back into a line that feeds this splitter
+      if (target && target.type !== 'splitter' && this.doesBuildingOutputToward(target, oppositeDir(d))) continue;
       if (target && this.tryAcceptItem(target, item.type, b.x, b.z, d)) {
         b.slots[0] = null;
         b.slots[1] = null;
@@ -796,7 +865,7 @@ export class Simulation {
 
   private tickFilter(b: Building): void {
     const item = b.slots[0] ?? b.slots[1];
-    if (!item || item.movedTick >= this.simTick) return;
+    if (!item || item.movedTick >= this.stamp) return;
     const match = b.filterResource !== null && item.type === b.filterResource;
     const outDir = match ? rotateDirCW(b.dir) : b.dir;
     const target = this.grid.getNeighbor(b.x, b.z, outDir)?.building;
@@ -809,7 +878,7 @@ export class Simulation {
 
   private tickMerger(b: Building): void {
     const item = b.slots[0] ?? b.slots[1];
-    if (!item || item.movedTick >= this.simTick) return;
+    if (!item || item.movedTick >= this.stamp) return;
     const target = this.grid.getNeighbor(b.x, b.z, b.dir)?.building;
     if (target && this.tryAcceptItem(target, item.type, b.x, b.z, b.dir)) {
       b.slots[0] = null;
@@ -849,7 +918,7 @@ export class Simulation {
       it.prevX = fromX;
       it.prevZ = fromZ;
       it.prevSlot = 1;
-      it.movedTick = this.simTick;
+      it.movedTick = this.stamp;
       target.slots[0] = it;
       return true;
     }
@@ -862,7 +931,7 @@ export class Simulation {
       it.prevX = fromX;
       it.prevZ = fromZ;
       it.prevSlot = 1;
-      it.movedTick = this.simTick;
+      it.movedTick = this.stamp;
       target.slots[0] = it;
       return true;
     }
@@ -872,7 +941,7 @@ export class Simulation {
       if (target.bridgeQueue.length >= 4) return false;
       target.bridgeQueue.push({
         type: resource,
-        ticksLeft: Math.max(2, target.bridgeSpan * 2),
+        ticksLeft: Math.max(2, Math.round((target.bridgeSpan * 2) / this.railSpeedMult)),
       });
       return true;
     }
@@ -888,6 +957,7 @@ export class Simulation {
     if (target.type === 'drone_pad') {
       if (target.siloCount >= 16) return false;
       if (target.siloResource && target.siloResource !== resource) return false;
+      if (target.siloCount === 0) target.droneCooldown = DRONE_BATCH_WAIT;
       target.siloResource = resource;
       target.siloCount++;
       return true;
@@ -965,12 +1035,16 @@ export class Simulation {
     if (meta.recipe) {
       if (b.efficiency < 0.5) return 'low_power';
       if (b.outputQueue.length >= 2) return 'blocked';
-      const hasAll = Object.entries(meta.recipe.inputs).every(
-        ([res, amt]) => (b.inputBuffer[res as ResourceId] ?? 0) >= (amt ?? 0),
-      );
-      return hasAll ? 'ok' : 'idle';
+      const missing = this.getMissingInputs(b);
+      if (missing.length === 0) return 'ok';
+      return missing.includes('coolant') ? 'no_fuel' : 'idle';
     }
     return 'ok';
+  }
+
+  getMissingInputs(b: Building): ResourceId[] {
+    const inputs = BUILDINGS[b.type].recipe?.inputs ?? {};
+    return (Object.keys(inputs) as ResourceId[]).filter((res) => (b.inputBuffer[res] ?? 0) < (inputs[res] ?? 0));
   }
 
   getGoalProgress(goalIndex: number): { current: number; target: number; done: boolean; sustainLeft: number } {
@@ -979,7 +1053,7 @@ export class Simulation {
     if (!goal) return { current: 0, target: 1, done: true, sustainLeft: 0 };
 
     if (goal.kind === 'deliver' && goal.resource) {
-      const current = this.lifetimeDelivered[goal.resource];
+      const current = this.lifetimeDelivered[goal.resource] - this.tierBaseline[goal.resource];
       return { current, target: goal.target, done: current >= goal.target, sustainLeft: 0 };
     }
     if (goal.kind === 'build' && goal.building) {
@@ -1026,6 +1100,7 @@ export class Simulation {
       if (this.tier < TIERS.length - 1) {
         this.credits += def.rewardCredits;
         this.tier++;
+        this.tierBaseline = { ...this.lifetimeDelivered };
         const nextDef = this.currentTierDef;
         if (nextDef.unlocksIsland) {
           this.grid.unlockIsland(nextDef.unlocksIsland);
@@ -1051,6 +1126,7 @@ export class Simulation {
   }
 
   getPendingAetherCores(): number {
+    if (!this.beaconComplete) return 0;
     const score =
       (this.beaconComplete ? 4 : 0) +
       this.tier * 0.7 +
@@ -1071,6 +1147,7 @@ export class Simulation {
   }
 
   ascend(): number {
+    if (!this.beaconComplete) return 0;
     const gain = Math.max(1, this.getPendingAetherCores());
     this.prestige.ascensions++;
     this.prestige.aetherCores += gain;
@@ -1088,11 +1165,13 @@ export class Simulation {
 
     this.simTick = 0;
     this.simTime = 0;
+    this.carriedRatesUntil = 0;
     this.dayCycleTime = 14;
     this.tier = 0;
     this.beaconComplete = false;
     this.credits = 200 + this.prestige.upgrades.start_credits * 250;
     this.lifetimeDelivered = emptyResourceRecord();
+    this.tierBaseline = emptyResourceRecord();
     this.stockpile = emptyResourceRecord();
     this.goalSustainTimers = new Array(TIERS[0].goals.length).fill(0);
 
@@ -1117,7 +1196,9 @@ export class Simulation {
       };
       if (b.damaged) sb.damaged = true;
       if (b.rrIndex) sb.rrIndex = b.rrIndex;
-      if (b.fuelTicks > 0) sb.fuelTicks = b.fuelTicks;
+      // An empty reactor must be saved too, or reloading refills its starter fuel
+      if (b.type === 'reactor' || b.fuelTicks > 0) sb.fuelTicks = b.fuelTicks;
+      if (b.invested !== BUILDINGS[b.type].cost) sb.invested = b.invested;
       if (b.processedCount > 0) sb.processedCount = b.processedCount;
       if (b.filterResource) sb.filterResource = b.filterResource;
       if (b.siloResource && b.siloCount > 0) {
@@ -1132,6 +1213,11 @@ export class Simulation {
       buildings.push(sb);
     }
 
+    const measuredRates = this.stats.getAllRatesPerMin(this.simTime);
+    if (this.simTime < this.carriedRatesUntil) {
+      for (const r of ALL_RESOURCES) measuredRates[r] = Math.max(measuredRates[r], this.carriedRates[r]);
+    }
+
     return {
       schemaVersion: 2,
       savedAt: Date.now(),
@@ -1142,8 +1228,9 @@ export class Simulation {
       beaconComplete: this.beaconComplete,
       goalSustainTimers: [...this.goalSustainTimers],
       lifetimeDelivered: { ...this.lifetimeDelivered },
+      tierBaseline: { ...this.tierBaseline },
       stockpile: { ...this.stockpile },
-      measuredRates: this.stats.getAllRatesPerMin(this.simTime),
+      measuredRates,
       lastEfficiency: this.powerSummary.efficiency,
       batteryStored: this.power.batteryStored,
       totalBuilt: this.totalBuilt,
@@ -1168,81 +1255,110 @@ export class Simulation {
     this.stats.reset();
     this.history.clear();
 
-    this.simTime = save.simTime ?? 0;
-    this.dayCycleTime = save.dayCycleTime ?? 14;
-    this.credits = save.credits ?? 180;
-    this.tier = Math.max(0, Math.min(TIERS.length - 1, save.tier ?? 0));
+    this.simTime = num(save.simTime);
+    this.dayCycleTime = num(save.dayCycleTime, 14);
+    this.credits = num(save.credits, 180);
+    this.tier = Math.max(0, Math.min(TIERS.length - 1, Math.trunc(num(save.tier))));
     this.beaconComplete = Boolean(save.beaconComplete);
     this.grid.setUnlockedByTier(this.tier);
-    this.goalSustainTimers = save.goalSustainTimers ?? new Array(this.currentTierDef.goals.length).fill(0);
-    this.lifetimeDelivered = { ...emptyResourceRecord(), ...save.lifetimeDelivered };
-    this.stockpile = { ...emptyResourceRecord(), ...save.stockpile };
-    this.totalBuilt = save.totalBuilt ?? 0;
-    this.totalPlayTime = save.totalPlayTime ?? 0;
-    this.power.batteryStored = save.batteryStored ?? 0;
+    this.goalSustainTimers = Array.isArray(save.goalSustainTimers)
+      ? save.goalSustainTimers.map((t) => num(t))
+      : new Array(this.currentTierDef.goals.length).fill(0);
+    this.lifetimeDelivered = resourceRecord(save.lifetimeDelivered);
+    this.tierBaseline = resourceRecord(save.tierBaseline);
+    this.stockpile = resourceRecord(save.stockpile);
+    this.carriedRates = resourceRecord(save.measuredRates);
+    this.carriedRatesUntil = this.simTime + WINDOW_SECONDS;
+    this.totalBuilt = num(save.totalBuilt);
+    this.totalPlayTime = num(save.totalPlayTime);
+    this.power.batteryStored = num(save.batteryStored);
     this.achievements = new Set(save.achievements ?? []);
     if (save.prestige) {
       this.prestige = {
-        ascensions: save.prestige.ascensions ?? 0,
-        aetherCores: save.prestige.aetherCores ?? 0,
-        totalAetherEarned: save.prestige.totalAetherEarned ?? 0,
+        ascensions: num(save.prestige.ascensions),
+        aetherCores: num(save.prestige.aetherCores),
+        totalAetherEarned: num(save.prestige.totalAetherEarned),
         upgrades: {
-          rail_speed: save.prestige.upgrades?.rail_speed ?? 0,
-          drill_speed: save.prestige.upgrades?.drill_speed ?? 0,
-          solar_yield: save.prestige.upgrades?.solar_yield ?? 0,
-          start_credits: save.prestige.upgrades?.start_credits ?? 0,
+          rail_speed: num(save.prestige.upgrades?.rail_speed),
+          drill_speed: num(save.prestige.upgrades?.drill_speed),
+          solar_yield: num(save.prestige.upgrades?.solar_yield),
+          start_credits: num(save.prestige.upgrades?.start_credits),
         },
       };
     }
-    this.settings = { ...this.settings, ...save.settings };
+    this.settings = {
+      muted: Boolean(save.settings?.muted ?? this.settings.muted),
+      volume: num(save.settings?.volume, this.settings.volume),
+      highQuality: Boolean(save.settings?.highQuality ?? this.settings.highQuality),
+      meteorEvents: Boolean(save.settings?.meteorEvents ?? this.settings.meteorEvents),
+      cameraHintDismissed: Boolean(save.settings?.cameraHintDismissed ?? this.settings.cameraHintDismissed),
+    };
     this.blueprints = [
       ...createBuiltinBlueprints(),
-      ...(save.blueprints ?? []).filter((b) => !b.builtin),
+      ...(save.blueprints ?? [])
+        .filter((b) => b && !b.builtin && typeof b.code === 'string')
+        .map((b) => ({
+          id: String(b.id),
+          name: String(b.name).slice(0, 32),
+          code: b.code,
+          createdAt: num(b.createdAt),
+          count: num(b.count),
+        })),
     ];
 
     let hasHub = false;
     for (const sb of save.buildings) {
-      if (!(sb.type in BUILDINGS)) continue;
-      const b = this.placeBuildingRaw(sb.x, sb.z, sb.type, sb.dir, sb.filterResource ?? null);
+      if (!sb || !Object.hasOwn(BUILDINGS, sb.type)) continue;
+      if (!Number.isInteger(sb.x) || !Number.isInteger(sb.z)) continue;
+      const dir = ([0, 1, 2, 3] as const).find((d) => d === sb.dir) ?? 0;
+      const filter = isResource(sb.filterResource) ? sb.filterResource : null;
+      const b = this.placeBuildingRaw(sb.x, sb.z, sb.type, dir, filter);
       if (!b) continue;
       if (b.type === 'hub') hasHub = true;
       b.damaged = Boolean(sb.damaged);
-      b.rrIndex = sb.rrIndex ?? 0;
-      if (typeof sb.fuelTicks === 'number') b.fuelTicks = sb.fuelTicks;
-      b.processedCount = sb.processedCount ?? 0;
-      if (sb.siloResource && sb.siloCount) {
+      b.rrIndex = Math.abs(Math.trunc(num(sb.rrIndex))) % 3;
+      b.fuelTicks = num(sb.fuelTicks, b.fuelTicks);
+      b.processedCount = num(sb.processedCount);
+      b.invested = num(sb.invested, b.invested);
+      if (isResource(sb.siloResource) && num(sb.siloCount) > 0) {
         b.siloResource = sb.siloResource;
-        b.siloCount = sb.siloCount;
+        b.siloCount = Math.min(SILO_CAPACITY, Math.trunc(num(sb.siloCount)));
       }
-      if (sb.inputBuffer) b.inputBuffer = { ...sb.inputBuffer };
-      if (sb.outputQueue) b.outputQueue = [...sb.outputQueue];
-      if (sb.slots) {
-        if (sb.slots[0]) b.slots[0] = this.newItem(sb.slots[0], b.x, b.z, 0);
-        if (sb.slots[1]) b.slots[1] = this.newItem(sb.slots[1], b.x, b.z, 1);
+      for (const r of ALL_RESOURCES) {
+        const n = num(sb.inputBuffer?.[r]);
+        if (n > 0) b.inputBuffer[r] = n;
+      }
+      if (Array.isArray(sb.outputQueue)) b.outputQueue = sb.outputQueue.filter(isResource);
+      for (const slot of [0, 1] as const) {
+        const res = sb.slots?.[slot];
+        if (isResource(res)) b.slots[slot] = this.newItem(res, b.x, b.z, slot);
       }
     }
     if (!hasHub) this.placeBuildingRaw(HUB_X, HUB_Z, 'hub', 0);
 
-    this.recomputeBridges();
+    // Curves first: bridge targeting depends on which belts are fed
     for (const b of this.grid.getAllBuildings()) {
       this.recomputeNeighborCurves(b.x, b.z);
     }
+    this.recomputeBridges();
 
-    let report: OfflineReport | null = null;
-    if (applyOffline) {
-      report = computeOfflineProgress(save, Date.now());
-      if (report) {
-        this.credits += report.creditsGained;
-        for (const [res, amt] of Object.entries(report.gained)) {
-          if (!amt) continue;
-          this.lifetimeDelivered[res as ResourceId] += amt;
-          this.stockpile[res as ResourceId] += amt;
-        }
-        this.offlineReport = report;
-      }
-    }
+    const report = applyOffline ? this.applyOfflineProgress(save) : null;
+    if (report) this.offlineReport = report;
 
     this.powerSummary = this.evaluatePower(0);
+    return report;
+  }
+
+  /** Credits the time elapsed since `save` was taken (reload or background tab) */
+  applyOfflineProgress(save: SaveDataV1, nowMs = Date.now()): OfflineReport | null {
+    const report = computeOfflineProgress(save, nowMs);
+    if (!report) return null;
+    this.credits += report.creditsGained;
+    for (const [res, amt] of Object.entries(report.gained)) {
+      if (!amt) continue;
+      this.lifetimeDelivered[res as ResourceId] += amt;
+      this.stockpile[res as ResourceId] += amt;
+    }
     return report;
   }
 
@@ -1260,12 +1376,16 @@ export class Simulation {
     this.power.batteryStored = 0;
     this.simTick = 0;
     this.simTime = 0;
+    this.carriedRatesUntil = 0;
+    this.offlineReport = null;
+    this.totalBuilt = 0;
     this.dayCycleTime = 14;
     this.totalPlayTime = 0;
     this.credits = 180;
     this.tier = 0;
     this.beaconComplete = false;
     this.lifetimeDelivered = emptyResourceRecord();
+    this.tierBaseline = emptyResourceRecord();
     this.stockpile = emptyResourceRecord();
     this.goalSustainTimers = new Array(TIERS[0].goals.length).fill(0);
     this.achievements.clear();

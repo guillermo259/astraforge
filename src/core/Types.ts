@@ -16,6 +16,13 @@ export function rotateDirCCW(dir: Direction): Direction {
   return ((dir + 1) & 3) as Direction;
 }
 
+/** +1 when a belt is fed from its local +X side, -1 from local -X, 0 when straight */
+export function railCurve(dir: Direction, inDir: Direction | null): -1 | 0 | 1 {
+  if (inDir === rotateDirCCW(dir)) return 1;
+  if (inDir === rotateDirCW(dir)) return -1;
+  return 0;
+}
+
 export function dirFromDelta(dx: number, dz: number): Direction | null {
   if (dx === 0 && dz === 1) return 0;
   if (dx === 1 && dz === 0) return 1;
@@ -160,6 +167,8 @@ export interface Building {
   overclockBoost: boolean;
   droneCooldown: number;
   processedCount: number;
+  /** Credits actually paid for this cell (base + upgrade); refunded in full on demolish */
+  invested: number;
 }
 
 export interface GridCell {
@@ -305,7 +314,7 @@ export interface SavedBlueprint {
 export interface CommandEntry {
   x: number;
   z: number;
-  prev: { type: BuildingType; dir: Direction; filterResource: ResourceId | null } | null;
+  prev: { type: BuildingType; dir: Direction; filterResource: ResourceId | null; invested: number } | null;
   next: { type: BuildingType; dir: Direction; filterResource: ResourceId | null } | null;
 }
 
@@ -340,6 +349,7 @@ export interface SerializedBuilding {
   rrIndex?: number;
   fuelTicks?: number;
   processedCount?: number;
+  invested?: number;
   filterResource?: ResourceId | null;
   siloResource?: ResourceId | null;
   siloCount?: number;
@@ -358,6 +368,8 @@ export interface SaveDataV1 {
   beaconComplete: boolean;
   goalSustainTimers: number[];
   lifetimeDelivered: Record<ResourceId, number>;
+  /** Lifetime deliveries when the current tier started; quotas count from here */
+  tierBaseline?: Record<ResourceId, number>;
   stockpile: Record<ResourceId, number>;
   measuredRates: Record<ResourceId, number>;
   lastEfficiency: number;

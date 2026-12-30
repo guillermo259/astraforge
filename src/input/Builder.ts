@@ -6,6 +6,7 @@ import { dirToYaw, rotateDirCW } from '../core/Types.ts';
 import type { BlueprintEntry, Building, BuildingType, Direction, GridCell } from '../core/Types.ts';
 import type { SoundEngine } from '../audio/SoundEngine.ts';
 import { createBuildingMesh } from '../render/MeshFactory.ts';
+import { disposeObject } from '../render/geometryBatching.ts';
 
 export type BuilderMode = 'build' | 'demolish' | 'blueprint_select' | 'blueprint_paste';
 
@@ -40,6 +41,7 @@ export class Builder {
   private downClient = { x: 0, y: 0 };
   private rightDownClient = { x: 0, y: 0 };
   private lastDragCell: { x: number; z: number } | null = null;
+  private lastDragUpgraded = false;
   private selectStart: { x: number; z: number } | null = null;
   private keys = new Set<string>();
   private enabled = false;
@@ -137,9 +139,11 @@ export class Builder {
   startPasteBlueprint(entries: BlueprintEntry[]): void {
     this.pasteEntries = entries;
     this.mode = 'blueprint_paste';
+    disposeObject(this.pasteGroup);
     this.pasteGroup.clear();
     for (const e of entries) {
       const refs = createBuildingMesh(e.type);
+      refs.statusHalo.visible = false;
       refs.group.position.set(e.dx, 0, e.dz);
       refs.group.rotation.y = dirToYaw(e.dir);
       this.tintObject(refs.group, 0x38bdf8, 0.55);
@@ -190,9 +194,20 @@ export class Builder {
     this.dom.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
     this.dom.addEventListener('contextmenu', this.onContextMenu);
+    this.dom.addEventListener('pointerleave', this.onPointerLeave);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
   }
+
+  /** Keys released while the window is unfocused never send keyup */
+  private onBlur = (): void => {
+    this.keys.clear();
+  };
+
+  private onPointerLeave = (): void => {
+    this.onHover?.(null);
+  };
 
   private onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
@@ -211,9 +226,11 @@ export class Builder {
   private rebuildGhost(): void {
     if (this.previewMesh) {
       this.ghostGroup.remove(this.previewMesh);
+      disposeObject(this.previewMesh);
       this.previewMesh = null;
     }
     const refs = createBuildingMesh(this.selectedType);
+    refs.statusHalo.visible = false;
     this.previewMesh = refs.group;
     this.previewType = this.selectedType;
     this.ghostGroup.add(refs.group);
@@ -322,21 +339,17 @@ export class Builder {
       });
 
       // Handle drag-to-build
-      if (this.isLeftDown && (this.selectedType === 'rail' || this.selectedType === 'rail_mk2' || this.selectedType === 'solar' || this.selectedType === 'battery')) {
-        if (!this.lastDragCell || this.lastDragCell.x !== coord.x || this.lastDragCell.z !== coord.z) {
-          this.handleDragStep(coord.x, coord.z);
-        }
+      if (this.isLeftDown && ['rail', 'rail_mk2', 'extractor_mk2', 'solar', 'battery'].includes(this.selectedType)) {
+        this.walkDrag(coord, (x, z) => this.handleDragStep(x, z));
       }
       return;
     }
 
     if (this.isLeftDown && this.mode === 'demolish') {
-      if (!this.lastDragCell || this.lastDragCell.x !== coord.x || this.lastDragCell.z !== coord.z) {
-        if (this.sim.removeBuilding(coord.x, coord.z)) {
-          this.audio.playDelete();
-        }
-        this.lastDragCell = { x: coord.x, z: coord.z };
-      }
+      this.walkDrag(coord, (x, z) => {
+        if (this.sim.removeBuilding(x, z)) this.audio.playDelete();
+        this.lastDragCell = { x, z };
+      });
     }
 
     this.onHover?.({
@@ -347,18 +360,38 @@ export class Builder {
     });
   };
 
+  /** Visits every cell between the last dragged one and `to`, since a fast pointer skips cells */
+  private walkDrag(to: { x: number; z: number }, visit: (x: number, z: number) => void): void {
+    if (!this.lastDragCell) {
+      visit(to.x, to.z);
+      return;
+    }
+    let { x, z } = this.lastDragCell;
+    while (x !== to.x || z !== to.z) {
+      if (Math.abs(to.x - x) >= Math.abs(to.z - z)) x += Math.sign(to.x - x);
+      else z += Math.sign(to.z - z);
+      visit(x, z);
+    }
+  }
+
   private handleDragStep(x: number, z: number): void {
     const isRail = this.selectedType === 'rail' || this.selectedType === 'rail_mk2';
     if (isRail && this.lastDragCell) {
       const dragDir = this.sim.getDragDirection(this.lastDragCell.x, this.lastDragCell.z, x, z);
       if (dragDir !== null) {
         this.direction = dragDir;
-        this.sim.orientRailCurve(this.lastDragCell.x, this.lastDragCell.z, null, dragDir);
+        // Upgrading in place keeps the line's original direction
+        if (!this.lastDragUpgraded) this.sim.orientRailCurve(this.lastDragCell.x, this.lastDragCell.z, dragDir);
       }
     }
-    const res = this.sim.placeBuilding(x, z, this.selectedType, this.direction);
+    // Dragging the Mk.II drill only upgrades: it never drops new drills along the path
+    const upgradeOnly = this.selectedType === 'extractor_mk2';
+    const res = upgradeOnly && this.sim.grid.getCell(x, z)?.building?.type !== 'extractor'
+      ? { ok: false }
+      : this.sim.placeBuilding(x, z, this.selectedType, this.direction);
+    this.lastDragUpgraded = Boolean(res.ok && 'upgraded' in res && res.upgraded);
     if (res.ok) {
-      if (res.upgraded) this.audio.playUpgrade();
+      if (this.lastDragUpgraded) this.audio.playUpgrade();
       else this.audio.playPlace(isRail);
     }
     this.lastDragCell = { x, z };
@@ -441,6 +474,7 @@ export class Builder {
         this.audio.playPlace(this.selectedType === 'rail' || this.selectedType === 'rail_mk2');
       }
       this.lastDragCell = coord;
+      this.lastDragUpgraded = Boolean(res.upgraded);
     } else if (res.reason && res.reason !== 'Celda ocupada' && res.reason !== 'Ya construido') {
       this.audio.playError();
       this.onToast?.('warning', 'No se pudo construir', res.reason);
@@ -586,7 +620,9 @@ export class Builder {
     this.dom.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
     this.dom.removeEventListener('contextmenu', this.onContextMenu);
+    this.dom.removeEventListener('pointerleave', this.onPointerLeave);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onBlur);
   }
 }
