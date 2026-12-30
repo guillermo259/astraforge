@@ -8,6 +8,7 @@ import { SoundEngine } from './audio/SoundEngine.ts';
 import { SceneManager } from './render/SceneManager.ts';
 import { BuildingSync } from './render/BuildingSync.ts';
 import { ItemRenderer } from './render/ItemRenderer.ts';
+import { loadKit, setKitEnabled } from './render/KitModels.ts';
 import { Builder } from './input/Builder.ts';
 import { Hud } from './ui/Hud.ts';
 
@@ -97,6 +98,7 @@ hud.onStartGame = () => {
 hud.onFocusIsland = (x, z, dist) => sceneMgr.focusPoint(x, z, dist);
 hud.onQualityChange = (high) => sceneMgr.setHighQuality(high);
 hud.onSaveNow = () => saveToLocalStorage(sim.serialize());
+hud.onModelsChange = () => void applyModelSetting();
 hud.onResetSave = () => {
   clearLocalSave();
   sim.resetFull();
@@ -107,8 +109,24 @@ hud.onApplyImportedSave = (data) => {
   saveToLocalStorage(sim.serialize());
   sceneMgr.setHighQuality(sim.settings.highQuality);
   audio.setConfig(sim.settings.muted, sim.settings.volume);
+  void applyModelSetting();
 };
 
+/** Downloads the trial models the first time they are wanted */
+async function applyModelSetting(): Promise<void> {
+  if (sim.settings.kitModels) {
+    try {
+      await loadKit();
+    } catch {
+      sim.settings.kitModels = false;
+      hud.notify({ kind: 'danger', title: 'Modelos nuevos', message: 'No se pudieron descargar. Se usan los actuales.' });
+      hud.renderAll();
+    }
+  }
+  setKitEnabled(sim.settings.kitModels);
+}
+
+void applyModelSetting();
 sceneMgr.setTitleMode(true);
 builder.setEnabled(false);
 

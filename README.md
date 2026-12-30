@@ -33,3 +33,8 @@ Espacio / F	Pausa / Velocidad 1× o 2×
 Despliegue en GitHub Pages
 
 Incluye .github/workflows/deploy.yml: al hacer push a main, ejecuta npm test, npm run build y publica dist/ automáticamente en GitHub Pages.
+
+## Créditos de modelos
+
+Los modelos 3D opcionales (Ajustes → "Modelos 3D nuevos") son del [Space Kit de Kenney](https://kenney.nl/assets/space-kit), licencia CC0. Ver `public/models/kenney-space-kit/License.txt`.
+

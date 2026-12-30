@@ -55,6 +55,7 @@ export class Hud {
   onStartGame?: () => void;
   onFocusIsland?: (x: number, z: number, dist: number) => void;
   onQualityChange?: (high: boolean) => void;
+  onModelsChange?: (kit: boolean) => void;
   onResetSave?: () => void;
   onSaveNow?: () => void;
   onApplyImportedSave?: (data: ReturnType<Simulation['serialize']>) => void;
@@ -838,6 +839,10 @@ export class Hud {
             <input type="checkbox" id="set-hq" ${this.sim.settings.highQuality ? 'checked' : ''} />
           </label>
           <label class="toggle-row">
+            <span>Modelos 3D nuevos (prueba)</span>
+            <input type="checkbox" id="set-kit" ${this.sim.settings.kitModels ? 'checked' : ''} />
+          </label>
+          <label class="toggle-row">
             <span>Eventos de micrometeoritos</span>
             <input type="checkbox" id="set-meteors" ${this.sim.settings.meteorEvents ? 'checked' : ''} />
           </label>
@@ -862,6 +867,11 @@ export class Hud {
         const val = (e.target as HTMLInputElement).checked;
         this.sim.settings.highQuality = val;
         this.onQualityChange?.(val);
+        this.onSaveNow?.();
+      });
+      content.querySelector('#set-kit')?.addEventListener('change', (e) => {
+        this.sim.settings.kitModels = (e.target as HTMLInputElement).checked;
+        this.onModelsChange?.(this.sim.settings.kitModels);
         this.onSaveNow?.();
       });
       content.querySelector('#set-meteors')?.addEventListener('change', (e) => {

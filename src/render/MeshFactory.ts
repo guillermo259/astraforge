@@ -1,6 +1,11 @@
 import * as THREE from 'three';
-import { RESOURCES } from '../core/Recipes.ts';
+import { BUILDINGS, RESOURCES } from '../core/Recipes.ts';
+import { createKitModel, isKitActive } from './KitModels.ts';
 import type { BuildingType, IslandDef, ResourceId } from '../core/Types.ts';
+
+function accentOf(type: BuildingType): number {
+  return new THREE.Color(BUILDINGS[type].color).getHex();
+}
 
 function stdMat(color: number, roughness = 0.55, metalness = 0.35, flat = true): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ color, roughness, metalness, flatShading: flat });
@@ -140,6 +145,29 @@ export function createIslandMesh(isl: IslandDef, unlocked: boolean): THREE.Group
   return group;
 }
 
+/** Procedural crystal cluster */
+function addShards(g: THREE.Group, resource: ResourceId, mat: THREE.Material): void {
+  const shardGeo = resource === 'titanium'
+    ? new THREE.BoxGeometry(0.18, 0.34, 0.18)
+    : resource === 'ice'
+      ? new THREE.ConeGeometry(0.11, 0.36, 5)
+      : new THREE.DodecahedronGeometry(0.16, 0);
+
+  const offsets = [
+    [0, 0.14, 0, 1.0, 0.1],
+    [0.18, 0.09, 0.12, 0.72, -0.35],
+    [-0.17, 0.08, -0.1, 0.68, 0.4],
+  ];
+  for (const [ox, oy, oz, sc, rot] of offsets) {
+    const m = new THREE.Mesh(shardGeo, mat);
+    m.position.set(ox, oy, oz);
+    m.scale.setScalar(sc);
+    m.rotation.set(rot * 0.5, rot * 2.2, rot);
+    m.castShadow = true;
+    g.add(m);
+  }
+}
+
 export function createDepositMesh(resource: ResourceId, isTemp = false): THREE.Group {
   const g = new THREE.Group();
   const meta = RESOURCES[resource];
@@ -166,25 +194,12 @@ export function createDepositMesh(resource: ResourceId, isTemp = false): THREE.G
   pad.position.y = 0.015;
   g.add(pad);
 
-  // Crystal cluster shards
-  const shardGeo = resource === 'titanium'
-    ? new THREE.BoxGeometry(0.18, 0.34, 0.18)
-    : resource === 'ice'
-      ? new THREE.ConeGeometry(0.11, 0.36, 5)
-      : new THREE.DodecahedronGeometry(0.16, 0);
-
-  const offsets = [
-    [0, 0.14, 0, 1.0, 0.1],
-    [0.18, 0.09, 0.12, 0.72, -0.35],
-    [-0.17, 0.08, -0.1, 0.68, 0.4],
-  ];
-  for (const [ox, oy, oz, sc, rot] of offsets) {
-    const m = new THREE.Mesh(shardGeo, mat);
-    m.position.set(ox, oy, oz);
-    m.scale.setScalar(sc);
-    m.rotation.set(rot * 0.5, rot * 2.2, rot);
-    m.castShadow = true;
-    g.add(m);
+  const rock = new THREE.Color(0x5a6478).lerp(new THREE.Color(meta.hex), 0.45).getHex();
+  const cluster = createKitModel('rock_crystals', { accent: meta.hex, rock, glow: isTemp ? 1.8 : 1.1 }, [0.74, 0.8, 0.74]);
+  if (cluster) {
+    g.add(cluster);
+  } else {
+    addShards(g, resource, mat);
   }
 
   if (isTemp) {
@@ -447,16 +462,23 @@ export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): B
     case 'extractor_mk2': {
       const isMk2 = type === 'extractor_mk2';
       const accent = isMk2 ? 0xfb923c : 0xff7b47;
-      const frame = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.32, 0.76), isMk2 ? stdMat(0x47332e, 0.45, 0.6) : darkMetal);
-      frame.position.y = 0.16;
-      frame.castShadow = true;
-      g.add(frame);
+      // Kit version: the drill works inside an open rig, so the node stays visible
+      const rig = createKitModel('structure', { accent: accentOf(type) }, [0.76, 0.62, 0.76]);
+      if (rig) {
+        g.add(rig);
+      } else {
+        const frame = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.32, 0.76), isMk2 ? stdMat(0x47332e, 0.45, 0.6) : darkMetal);
+        frame.position.y = 0.16;
+        frame.castShadow = true;
+        g.add(frame);
 
-      const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.32, 0.28, 6), slateBody);
-      collar.position.y = 0.42;
-      g.add(collar);
+        const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.32, 0.28, 6), slateBody);
+        collar.position.y = 0.42;
+        g.add(collar);
+      }
 
       const drill = new THREE.Group();
+      if (rig) drill.position.y = -0.1;
       const head = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.42, 4), emissiveMat(accent, isMk2 ? 1.5 : 1.05));
       head.rotation.x = Math.PI;
       head.position.y = 0.58;
@@ -529,15 +551,20 @@ export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): B
     }
 
     case 'assembler': {
-      const body = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.42, 0.86), slateBody);
-      body.position.y = 0.21;
-      body.castShadow = true;
-      g.add(body);
-      const dome = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.38, 0.24, 6), emissiveMat(0x22c55e, 1.2));
-      dome.position.y = 0.5;
-      g.add(dome);
+      const kit = createKitModel('machine_generator', { accent: accentOf(type) }, [1.6, 1.15, 1.85]);
+      if (kit) {
+        g.add(kit);
+      } else {
+        const body = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.42, 0.86), slateBody);
+        body.position.y = 0.21;
+        body.castShadow = true;
+        g.add(body);
+        const dome = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.38, 0.24, 6), emissiveMat(0x22c55e, 1.2));
+        dome.position.y = 0.5;
+        g.add(dome);
+      }
       const arm = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.08, 0.08), lightTrim);
-      arm.position.y = 0.68;
+      arm.position.y = kit ? 0.54 : 0.68;
       g.add(arm);
       refs.spinner = arm;
       addArrow(0x4ade80, 0.12, 0.48);
@@ -560,13 +587,18 @@ export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): B
     }
 
     case 'refinery': {
-      const base = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.28, 0.88), darkMetal);
-      base.position.y = 0.14;
-      g.add(base);
-      const col = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.26, 0.92, 6), slateBody);
-      col.position.y = 0.66;
-      col.castShadow = true;
-      g.add(col);
+      const kit = createKitModel('machine_generatorLarge', { accent: accentOf(type) }, [0.86, 0.85, 0.68]);
+      if (kit) {
+        g.add(kit);
+      } else {
+        const base = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.28, 0.88), darkMetal);
+        base.position.y = 0.14;
+        g.add(base);
+        const col = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.26, 0.92, 6), slateBody);
+        col.position.y = 0.66;
+        col.castShadow = true;
+        g.add(col);
+      }
       const qRing = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.045, 6, 16), emissiveMat(0x80ed99, 1.6));
       qRing.position.y = 0.72;
       qRing.rotation.x = Math.PI / 2;
@@ -750,6 +782,7 @@ export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): B
 
 let droneParts: { body: THREE.BufferGeometry; cargo: THREE.BufferGeometry; hull: THREE.Material } | null = null;
 const droneCargoMaterials = new Map<number, THREE.Material>();
+let kitDrone: THREE.Group | null = null;
 
 /** Drones come and go constantly, so their GPU resources are shared and never freed */
 export function createDroneMesh(colorHex: number): THREE.Group {
@@ -764,9 +797,19 @@ export function createDroneMesh(colorHex: number): THREE.Group {
     droneCargoMaterials.set(colorHex, cargoMaterial);
   }
   const g = new THREE.Group();
-  const body = new THREE.Mesh(droneParts.body, droneParts.hull);
-  body.scale.set(1.2, 0.65, 1.2);
-  g.add(body);
+  if (isKitActive()) {
+    if (!kitDrone) {
+      kitDrone = createKitModel('craft_speederA', { accent: 0xfbbf24 }, [0.24, 0.24, 0.24])!;
+      kitDrone.rotation.y = Math.PI; // the pack's ships face -Z, drones fly towards +Z
+      kitDrone.position.y = -0.07; // sit on top of the cargo box
+    }
+    // clone() shares geometry and materials, so launching drones allocates nothing on the GPU
+    g.add(kitDrone.clone());
+  } else {
+    const body = new THREE.Mesh(droneParts.body, droneParts.hull);
+    body.scale.set(1.2, 0.65, 1.2);
+    g.add(body);
+  }
   const cargo = new THREE.Mesh(droneParts.cargo, cargoMaterial);
   cargo.position.y = -0.14;
   g.add(cargo);

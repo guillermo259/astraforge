@@ -4,6 +4,7 @@ import type { Simulation } from '../core/Simulation.ts';
 import type { Building, IslandId } from '../core/Types.ts';
 import { BuildingRenderer } from './BuildingRenderer.ts';
 import { disposeObject, mergeByMaterial } from './geometryBatching.ts';
+import { isKitActive } from './KitModels.ts';
 import {
   createBuildingMesh,
   createDepositMesh,
@@ -31,6 +32,7 @@ export class BuildingSync {
   private hubPulses: Array<{ mesh: THREE.Mesh; age: number }> = [];
   private linkRebuildCounter = 0;
   private linkSignature = '';
+  private kitActive = isKitActive();
   private pulseGeometry = new THREE.RingGeometry(0.45, 0.62, 24);
 
   private sim: Simulation;
@@ -67,6 +69,8 @@ export class BuildingSync {
 
   /** Deposits never change, so they are baked into one mesh per look */
   private rebuildStaticDeposits(): void {
+    disposeObject(this.depositsGroup);
+    this.depositsGroup.clear();
     const source = new THREE.Group();
     for (const cell of this.sim.grid.cells.values()) {
       if (cell.deposit) {
@@ -109,6 +113,17 @@ export class BuildingSync {
       }
     }
     if (islandChanged) this.rebuildIslands();
+
+    // Deposits and drones are built once, so redo them when the model set changes
+    if (this.kitActive !== isKitActive()) {
+      this.kitActive = isKitActive();
+      this.rebuildStaticDeposits();
+      for (const m of this.tempDepositMeshes.values()) disposeObject(m);
+      this.tempDepositsGroup.clear();
+      this.tempDepositMeshes.clear();
+      this.dronesGroup.clear();
+      this.droneMeshes.clear();
+    }
 
     // 2. Sync temporary passing asteroid deposits
     const activeTemp = new Set<string>();

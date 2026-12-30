@@ -324,6 +324,8 @@ export interface GameSettings {
   highQuality: boolean;
   meteorEvents: boolean;
   cameraHintDismissed: boolean;
+  /** Trial low-poly models from Kenney's Space Kit */
+  kitModels: boolean;
 }
 
 export interface OfflineReport {
