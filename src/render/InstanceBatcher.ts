@@ -23,9 +23,11 @@ export class InstanceBatcher {
   private batches = new Map<THREE.BufferGeometry, Map<THREE.Material, Batch>>();
   private all: Batch[] = [];
   private parent: THREE.Object3D;
+  private layer: number;
 
-  constructor(parent: THREE.Object3D) {
+  constructor(parent: THREE.Object3D, layer = 0) {
     this.parent = parent;
+    this.layer = layer;
   }
 
   begin(): void {
@@ -63,6 +65,7 @@ export class InstanceBatcher {
     mesh.receiveShadow = part.receiveShadow;
     // Instances move around the whole map, so a cached bounding sphere would cull wrongly
     mesh.frustumCulled = false;
+    mesh.layers.set(this.layer);
     this.parent.add(mesh);
     return mesh;
   }

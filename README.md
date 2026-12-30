@@ -34,6 +34,10 @@ Despliegue en GitHub Pages
 
 Incluye .github/workflows/deploy.yml: al hacer push a main, ejecuta npm test, npm run build y publica dist/ automáticamente en GitHub Pages.
 
+## Gráficos
+
+Materiales PBR con texturas generadas por código, iluminación por entorno, sombras del sol, reflejo plano en las plataformas, luz volumétrica, bloom, etalonaje de color según día/eclipse/ráfaga, decoración por instancias en los asteroides y brazos robóticos con esqueleto. Desmarcar "Gráficos altos" en Ajustes quita reflejos, luz volumétrica, bloom, sombras, entorno y relieve.
+
 ## Créditos de modelos
 
 Los modelos 3D low-poly (activados por defecto; se apagan en Ajustes → "Modelos 3D nuevos") son del [Space Kit de Kenney](https://kenney.nl/assets/space-kit), licencia CC0. Ver `public/models/kenney-space-kit/License.txt`.

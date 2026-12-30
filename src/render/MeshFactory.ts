@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import { BUILDINGS, RESOURCES } from '../core/Recipes.ts';
 import { createKitModel, isKitActive } from './KitModels.ts';
+import { deckMaps, rockMaps, withPanelDetail, withSurfaceMaps } from './pbrTextures.ts';
+import { armSpots, createRobotArm, placeArm, poseArm } from './RobotArm.ts';
+import { NO_MIRROR_LAYER } from './DeckReflection.ts';
 import type { BuildingType, IslandDef, ResourceId } from '../core/Types.ts';
 
 function accentOf(type: BuildingType): number {
@@ -8,7 +11,7 @@ function accentOf(type: BuildingType): number {
 }
 
 function stdMat(color: number, roughness = 0.55, metalness = 0.35, flat = true): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({ color, roughness, metalness, flatShading: flat });
+  return withPanelDetail(new THREE.MeshStandardMaterial({ color, roughness, metalness, flatShading: flat }));
 }
 
 function emissiveMat(color: number, intensity = 1.45): THREE.MeshStandardMaterial {
@@ -61,17 +64,28 @@ export function createIslandMesh(isl: IslandDef, unlocked: boolean): THREE.Group
   const cz = (isl.minZ + isl.maxZ) / 2;
   group.position.set(cx, 0, cz);
 
-  // Top playable slab
-  const slab = new THREE.Mesh(
-    new THREE.BoxGeometry(w, 0.42, d),
+  // Top playable slab: PBR deck plating on top, painted hull on the sides
+  const fade = { transparent: !unlocked, opacity: unlocked ? 1 : 0.24 };
+  const top = withSurfaceMaps(
     new THREE.MeshStandardMaterial({
-      color: new THREE.Color(isl.topColor),
-      roughness: 0.78,
-      metalness: 0.18,
-      transparent: !unlocked,
-      opacity: unlocked ? 1 : 0.24,
+      color: new THREE.Color(isl.topColor).multiplyScalar(1.3),
+      roughness: 1,
+      metalness: 0.55,
+      ...fade,
     }),
+    deckMaps(),
   );
+  const side = withPanelDetail(new THREE.MeshStandardMaterial({ color: new THREE.Color(isl.topColor), roughness: 0.6, metalness: 0.65, ...fade }));
+  const slabGeo = new THREE.BoxGeometry(w, 0.42, d);
+  // One texture tile covers 4 × 4 cells, so plate seams fall on the grid lines
+  const uv = slabGeo.attributes.uv;
+  for (let i = 8; i < 12; i++) uv.setXY(i, uv.getX(i) * (w / 4), uv.getY(i) * (d / 4));
+  slabGeo.clearGroups();
+  slabGeo.addGroup(0, 12, 0);
+  slabGeo.addGroup(12, 6, 1); // the +Y face
+  slabGeo.addGroup(18, 18, 0);
+  const slab = new THREE.Mesh(slabGeo, [side, top]);
+  slab.layers.set(NO_MIRROR_LAYER);
   slab.position.y = -0.21;
   slab.receiveShadow = unlocked;
   group.add(slab);
@@ -90,18 +104,19 @@ export function createIslandMesh(isl: IslandDef, unlocked: boolean): THREE.Group
     pos.setXYZ(i, vx * factor * (w / Math.max(w, d) * 1.08), vy, vz * factor * (d / Math.max(w, d) * 1.08));
   }
   rockGeo.computeVertexNormals();
-  const rock = new THREE.Mesh(
-    rockGeo,
-    new THREE.MeshStandardMaterial({
-      color: new THREE.Color(isl.rockColor),
-      roughness: 0.92,
-      metalness: 0.12,
-      flatShading: true,
-      transparent: !unlocked,
-      opacity: unlocked ? 1 : 0.16,
-    }),
-  );
+  const rockUv = rockGeo.attributes.uv;
+  for (let i = 0; i < rockUv.count; i++) rockUv.setXY(i, rockUv.getX(i) * 6, rockUv.getY(i) * 2.5);
+  const rockMaterial = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(isl.rockColor).multiplyScalar(1.5),
+    roughness: 1,
+    metalness: 0.12,
+    flatShading: true,
+    transparent: !unlocked,
+    opacity: unlocked ? 1 : 0.16,
+  });
+  const rock = new THREE.Mesh(rockGeo, withSurfaceMaps(rockMaterial, rockMaps()));
   rock.rotation.x = Math.PI;
+  rock.layers.set(NO_MIRROR_LAYER);
   rock.position.y = -0.4 - height / 2;
   group.add(rock);
 
@@ -240,6 +255,8 @@ export interface BuildingMeshRefs {
   fillBar?: THREE.Mesh;
   filterGem?: THREE.Mesh;
   statusHalo: THREE.Mesh;
+  /** Skinned arms: drawn per building, not instanced with the body */
+  rig?: THREE.Group;
   beaconParts?: THREE.Group[];
   beaconBeam?: THREE.Mesh;
 }
@@ -265,6 +282,19 @@ export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): B
   refs.statusHalo.rotation.x = -Math.PI / 2;
   refs.statusHalo.position.y = 0.03;
   g.add(refs.statusHalo);
+
+  // Rest pose for previews; RigRenderer animates its own copies on placed machines
+  const mountArms = (kit: boolean) => {
+    const rig = new THREE.Group();
+    for (const spot of armSpots(type, kit)) {
+      const arm = createRobotArm(accentOf(type), true);
+      placeArm(arm, spot);
+      poseArm(arm, 0, false, spot.style);
+      rig.add(arm.mesh);
+    }
+    g.add(rig);
+    refs.rig = rig;
+  };
 
   // Small forward direction arrow helper for directional blocks
   const addArrow = (color: number, y = 0.095, z = 0.32) => {
@@ -563,10 +593,7 @@ export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): B
         dome.position.y = 0.5;
         g.add(dome);
       }
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.08, 0.08), lightTrim);
-      arm.position.y = kit ? 0.54 : 0.68;
-      g.add(arm);
-      refs.spinner = arm;
+      mountArms(Boolean(kit));
       addArrow(0x4ade80, 0.12, 0.48);
       break;
     }
@@ -644,18 +671,19 @@ export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): B
       const base = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.52, 0.22, 8), darkMetal);
       base.position.y = 0.11;
       g.add(base);
-      const star = new THREE.Mesh(new THREE.IcosahedronGeometry(0.2, 0), emissiveMat(0xfde047, 2.1));
+      const star = new THREE.Mesh(new THREE.IcosahedronGeometry(0.2, 0), emissiveMat(0xfde047, 1.6));
       star.position.y = 0.78;
       g.add(star);
-      const r1 = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.04, 6, 20), emissiveMat(0xf97316, 1.5));
+      const r1 = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.04, 6, 20), emissiveMat(0xf97316, 1.0));
       r1.position.y = 0.78;
       g.add(r1);
-      const r2 = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.03, 6, 20), emissiveMat(0xfef08a, 1.4));
+      const r2 = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.03, 6, 20), emissiveMat(0xfef08a, 0.8));
       r2.position.y = 0.78;
       r2.rotation.y = Math.PI / 2;
       g.add(r2);
       refs.spinner = r1;
       refs.spinner2 = r2;
+      mountArms(false);
       addArrow(0xfde047, 0.12, 0.48);
       break;
     }

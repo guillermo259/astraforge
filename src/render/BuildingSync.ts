@@ -1,8 +1,10 @@
 import * as THREE from 'three';
-import { HUB_X, HUB_Z, ISLANDS, RESOURCES } from '../core/Recipes.ts';
+import { BUILDINGS, HUB_X, HUB_Z, ISLANDS, RESOURCES } from '../core/Recipes.ts';
 import type { Simulation } from '../core/Simulation.ts';
 import type { Building, IslandId } from '../core/Types.ts';
+import { createIslandDecor, disposeDecor } from './AsteroidDecor.ts';
 import { BuildingRenderer } from './BuildingRenderer.ts';
+import { DeckReflection } from './DeckReflection.ts';
 import { disposeObject, mergeByMaterial } from './geometryBatching.ts';
 import { isKitActive } from './KitModels.ts';
 import {
@@ -12,6 +14,8 @@ import {
   createIslandMesh,
 } from './MeshFactory.ts';
 import type { BuildingMeshRefs } from './MeshFactory.ts';
+import { RigRenderer } from './RigRenderer.ts';
+import { Volumetrics } from './Volumetrics.ts';
 
 export class BuildingSync {
   private islandsGroup = new THREE.Group();
@@ -21,6 +25,11 @@ export class BuildingSync {
   private linksGroup = new THREE.Group();
   private fxGroup = new THREE.Group();
   private dronesGroup = new THREE.Group();
+  private decorGroup = new THREE.Group();
+  private reflection: DeckReflection;
+  private volumetrics: Volumetrics;
+  private rigs: RigRenderer;
+  private highQuality = true;
 
   private islandUnlockedCache = new Map<IslandId, boolean>();
   private buildings: BuildingRenderer;
@@ -46,6 +55,12 @@ export class BuildingSync {
     scene.add(this.linksGroup);
     scene.add(this.fxGroup);
     scene.add(this.dronesGroup);
+    scene.add(this.decorGroup);
+    this.reflection = new DeckReflection(scene);
+    this.volumetrics = new Volumetrics(scene);
+    const rigsGroup = new THREE.Group();
+    scene.add(rigsGroup);
+    this.rigs = new RigRenderer(rigsGroup);
 
     this.buildings = new BuildingRenderer(this.buildingsGroup);
     // The Hub is unique and has the monument stages, so it stays a regular mesh
@@ -65,6 +80,19 @@ export class BuildingSync {
       this.islandUnlockedCache.set(isl.id, unlocked);
       this.islandsGroup.add(createIslandMesh(isl, unlocked));
     }
+
+    const open = ISLANDS.filter((isl) => this.sim.grid.isIslandUnlocked(isl.id));
+    for (const group of this.decorGroup.children) disposeDecor(group as THREE.Group);
+    this.decorGroup.clear();
+    for (const isl of open) this.decorGroup.add(createIslandDecor(isl));
+    this.reflection.rebuild(open);
+  }
+
+  /** Reflections and light shafts belong to the high quality preset */
+  setHighQuality(high: boolean): void {
+    this.highQuality = high;
+    this.reflection.setEnabled(high);
+    this.volumetrics.setEnabled(high);
   }
 
   /** Deposits never change, so they are baked into one mesh per look */
@@ -155,6 +183,8 @@ export class BuildingSync {
       else this.buildings.add(b, dt, elapsed, this.sim.powerSummary);
     }
     this.buildings.end();
+    this.rigs.update(allBuildings, dt);
+    this.syncVolumetrics(allBuildings, elapsed);
 
     // 4. Rebuild bridge beams & relay energy arcs periodically
     this.linkRebuildCounter++;
@@ -205,6 +235,20 @@ export class BuildingSync {
     }
   }
 
+  private syncVolumetrics(buildings: readonly Building[], elapsed: number): void {
+    const { eclipseFactor } = this.sim.powerSummary;
+    this.volumetrics.begin(elapsed, eclipseFactor, this.sim.beaconStage);
+    for (const b of buildings) {
+      if (b.damaged || b.status !== 'ok' || b.type === 'hub') continue;
+      const { category } = BUILDINGS[b.type];
+      if (eclipseFactor > 0.05 && (category === 'production' || category === 'advanced')) this.volumetrics.addLamp(b.x, b.z);
+      if (b.type === 'reactor') this.volumetrics.addBeam(b.x, b.z, 0xff7a1a);
+      else if (b.type === 'drone_pad') this.volumetrics.addBeam(b.x, b.z, 0xfbbf24, 1.2);
+      else if (b.type === 'starforge') this.volumetrics.addBeam(b.x, b.z, 0xfde047, 1.4);
+    }
+    this.volumetrics.end();
+  }
+
   private syncHub(b: Building, dt: number, elapsed: number): void {
     const { group, spinner, spinner2, beaconParts, beaconBeam } = this.hub;
     group.position.set(b.x, 0, b.z);
@@ -221,7 +265,8 @@ export class BuildingSync {
     });
     if (beaconBeam) {
       const mat = beaconBeam.material as THREE.MeshBasicMaterial;
-      mat.opacity = stage >= 4 ? 0.18 + Math.sin(elapsed * 3) * 0.06 : 0;
+      // In high quality the volumetric column replaces this flat beam
+      mat.opacity = stage >= 4 && !this.highQuality ? 0.18 + Math.sin(elapsed * 3) * 0.06 : 0;
     }
   }
 

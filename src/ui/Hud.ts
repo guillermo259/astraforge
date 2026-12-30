@@ -835,7 +835,7 @@ export class Hud {
       content.innerHTML = `
         <div class="settings-list">
           <label class="toggle-row">
-            <span>Gráficos altos (Bloom + Sombras)</span>
+            <span>Gráficos altos (bloom, sombras, reflejos, luz volumétrica)</span>
             <input type="checkbox" id="set-hq" ${this.sim.settings.highQuality ? 'checked' : ''} />
           </label>
           <label class="toggle-row">
