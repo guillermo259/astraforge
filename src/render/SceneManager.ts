@@ -278,7 +278,7 @@ export class SceneManager {
     this.hemiLight.intensity = 0.74 - ecl * 0.34;
     this.rimLight.intensity = 0.68 + ecl * 0.35;
 
-    const skyDay = new THREE.Color(solarFlare ? 0x101118 : 0x060b16);
+    const skyDay = new THREE.Color(solarFlare ? 0x2e2006 : 0x060b16);
     const skyEclipse = new THREE.Color(0x03050a);
     (this.scene.background as THREE.Color).copy(skyDay).lerp(skyEclipse, ecl);
     (this.scene.fog as THREE.FogExp2).color.copy(this.scene.background as THREE.Color);

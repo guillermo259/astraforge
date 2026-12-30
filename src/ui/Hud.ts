@@ -4,7 +4,9 @@ import {
   BUILDINGS,
   ISLANDS,
   PRESTIGE_UPGRADES,
+  REACTOR_FUEL_SECONDS,
   RESOURCES,
+  TEMP_DEPOSIT_SPEED,
   TIERS,
   getRecipeItemsPerMin,
 } from '../core/Recipes.ts';
@@ -13,6 +15,7 @@ import { decodeBlueprint } from '../core/Blueprints.ts';
 import { exportSaveJson, parseSaveJson } from '../core/SaveSystem.ts';
 import { ALL_RESOURCES } from '../core/Types.ts';
 import type {
+  Building,
   BuildingCategory,
   BuildingType,
   NotificationEvent,
@@ -291,6 +294,7 @@ export class Hud {
     this.renderObjective();
     this.renderEventBanner();
     this.renderDock();
+    this.renderTooltip();
     if (this.drawerOpen && (this.drawerTab === 'stats' || this.drawerTab === 'prestige')) {
       this.renderDrawerContent();
     }
@@ -596,21 +600,35 @@ export class Hud {
     if (!content) return;
 
     if (this.drawerTab === 'recipes') {
-      const machines = BUILDABLE_ORDER.map((t) => BUILDINGS[t]).filter((b) => b.recipe && b.type !== 'extractor' && b.type !== 'extractor_mk2');
+      const machines = BUILDABLE_ORDER.map((t) => BUILDINGS[t]).filter((b) => b.recipe && !b.drillSpeed);
+      const card = (type: BuildingType, flow: string) => {
+        const m = BUILDINGS[type];
+        const power = m.reactorMW ? `+${m.reactorMW}` : `${m.powerMW}`;
+        return `<div class="recipe-card ${this.sim.isBuildingUnlocked(type) ? '' : 'dim'}">
+          <div class="rc-head"><strong>${m.name}</strong><span class="mono">${power} MW</span></div>
+          <div class="rc-flow">${flow}</div>
+        </div>`;
+      };
+      const pill = (id: ResourceId, perMin: number) => `<span class="res-pill" style="--c:${RESOURCES[id].color}">${RESOURCES[id].shortName} ${perMin}/m</span>`;
+      const drills = (['extractor', 'extractor_mk2'] as const).map((type) => {
+        const m = BUILDINGS[type];
+        const perMin = Math.round((60 / m.recipe!.craftSeconds) * (m.drillSpeed ?? 1) * 10) / 10;
+        return card(type, `Nodo → <span class="res-pill">Mineral ${perMin}/m</span>`);
+      });
+      const reactor = card('reactor', `${pill('coolant', 60 / REACTOR_FUEL_SECONDS.coolant)} o ${pill('plasma', 60 / REACTOR_FUEL_SECONDS.plasma)}`);
       content.innerHTML = `
         <div class="dr-section-title">Ratios de Máquinas (por minuto al 100%)</div>
         <div class="recipe-list">
+          ${drills.join('')}
           ${machines
             .map((m) => {
               const r = getRecipeItemsPerMin(m.type);
-              const inStr = r.inputs.map((x) => `<span class="res-pill" style="--c:${RESOURCES[x.id].color}">${RESOURCES[x.id].shortName} ${x.perMin}/m</span>`).join(' ');
-              const outStr = r.outputs.map((x) => `<span class="res-pill" style="--c:${RESOURCES[x.id].color}">${RESOURCES[x.id].shortName} ${x.perMin}/m</span>`).join(' ');
-              return `<div class="recipe-card ${this.sim.isBuildingUnlocked(m.type) ? '' : 'dim'}">
-                <div class="rc-head"><strong>${m.name}</strong><span class="mono">${m.powerMW} MW</span></div>
-                <div class="rc-flow">${inStr} → ${outStr}</div>
-              </div>`;
+              const inStr = r.inputs.map((x) => pill(x.id, x.perMin)).join(' ');
+              const outStr = r.outputs.map((x) => pill(x.id, x.perMin)).join(' ');
+              return card(m.type, `${inStr} → ${outStr}`);
             })
             .join('')}
+          ${reactor}
         </div>
         <div class="dr-section-title" style="margin-top:14px">Recursos</div>
         <div class="res-grid">
@@ -772,7 +790,7 @@ export class Hud {
           <div class="pr-stat"><span>Núcleos de Éter</span><strong class="amber">${this.sim.prestige.aetherCores}</strong></div>
           <div class="pr-stat"><span>Ascensiones</span><strong>${this.sim.prestige.ascensions}</strong></div>
           <p class="pr-desc">Reinicia el sector conservando todos tus <strong>Blueprints</strong>, <strong>Logros</strong> y mejoras permanentes.</p>
-          <button id="btn-ascend" class="btn-primary" ${pending < 1 ? 'disabled' : ''}>Ascender (+${pending} Éter)</button>
+          <button id="btn-ascend" class="btn-primary" ${pending < 1 ? 'disabled' : ''}>${this.sim.beaconComplete ? `Ascender (+${pending} Éter)` : 'Se abre al encender el Faro'}</button>
         </div>
         <div class="dr-section-title" style="margin-top:14px">Mejoras Permanentes</div>
         <div class="upg-list">
@@ -892,6 +910,30 @@ export class Hud {
     }
   }
 
+  private statusLine(b: Building): string {
+    const line = (kind: string, text: string) => `<span class="tt-${kind}">${text}</span>`;
+    const missing = () => this.sim.getMissingInputs(b).map((r) => RESOURCES[r].shortName).join(' + ');
+    if (b.damaged) return line('danger', 'Dañada: clic para reparar');
+    switch (b.status) {
+      case 'low_power':
+        return line('warn', `Sin energía suficiente (${Math.round(b.efficiency * 100)}%): añade Paneles, Baterías o un Reactor`);
+      case 'no_fuel':
+        return line('cyan', b.type === 'reactor' ? 'Sin combustible: tráele Refrigerante o Plasma' : `Falta ${missing()}`);
+      case 'blocked':
+        return line('danger', b.type === 'bridge'
+          ? 'Sin destino: pon un riel o máquina al frente (máx. 4 celdas)'
+          : 'Salida bloqueada: conecta o libera la celda del frente');
+      case 'no_edge':
+        return line('danger', 'Requiere borde exterior');
+      case 'no_deposit':
+        return line('danger', 'Sin depósito debajo');
+      case 'idle':
+        return BUILDINGS[b.type].recipe ? line('dim', `Esperando ${missing()}`) : '';
+      default:
+        return '';
+    }
+  }
+
   private renderTooltip(): void {
     const info = this.hoverInfo;
     if (this.titleVisible || !info || !info.cell) {
@@ -903,15 +945,13 @@ export class Hud {
     const isl = ISLANDS.find((i) => i.id === info.cell!.island);
     const dep = info.cell.tempDeposit ?? info.cell.deposit;
 
-    if (info.building) {
-      const b = info.building;
+    // Read the cell live: the status changes while the pointer rests on it
+    const b = info.cell.building;
+    if (b) {
       const meta = BUILDINGS[b.type];
       lines.push(`<strong>${meta.name}</strong>`);
-      if (b.damaged) lines.push(`<span class="tt-danger">Dañada — clic para reparar</span>`);
-      else if (b.status === 'low_power') lines.push(`<span class="tt-warn">Baja energía (${Math.round(b.efficiency * 100)}%)</span>`);
-      else if (b.status === 'no_fuel') lines.push(`<span class="tt-warn">Sin combustible (Refrigerante/Plasma)</span>`);
-      else if (b.status === 'no_edge') lines.push(`<span class="tt-danger">Requiere borde exterior</span>`);
-      else if (b.status === 'no_deposit') lines.push(`<span class="tt-warn">Sin depósito debajo</span>`);
+      const status = this.statusLine(b);
+      if (status) lines.push(status);
       if (b.edgeBonus) lines.push(`<span class="tt-ok">Bono de borde +25% MW</span>`);
       if (b.overclockBoost) lines.push(`<span class="tt-warn">Overclock +50% vel.</span>`);
       if (b.relayBoost) lines.push(`<span class="tt-cyan">Relé activo −20% MW</span>`);
@@ -929,13 +969,13 @@ export class Hud {
       }
     } else if (dep) {
       lines.push(`<strong>Nodo: ${RESOURCES[dep].name}</strong>`);
-      if (info.cell.tempDeposit) lines.push(`<span class="tt-ok">Asteroide temporal (${Math.ceil(info.cell.tempDepositTicks / 12)} s)</span>`);
+      if (info.cell.tempDeposit) lines.push(`<span class="tt-ok">Asteroide temporal ×${TEMP_DEPOSIT_SPEED} (${Math.ceil(info.cell.tempDepositTicks / 12)} s)</span>`);
     } else if (isl) {
       lines.push(`<strong>${isl.name}</strong>`);
       if (info.cell.isEdge) lines.push(`<span class="tt-dim">Borde · Solar +25% / Eyector OK</span>`);
     }
 
-    if (info.reason && !info.canPlace && this.builder.mode === 'build' && !info.building) {
+    if (info.reason && !info.canPlace && this.builder.mode === 'build' && !b) {
       lines.push(`<span class="tt-danger">${info.reason}</span>`);
     }
 

@@ -3,7 +3,7 @@ ASTRAFORGE — Micro-Planta en Asteroides
 Juego 3D estilizado de automatización y construcción de fábricas en navegador, desplegable estáticamente en GitHub Pages.
 
 Características principales
-4 islas asteroidales con progresión real de ~3 horas (Tiers 0–6) sin prestigio:
+4 islas asteroidales con 7 Tiers (0–6); las cuotas están calculadas para unas 3 horas con 1–2 líneas por producto:
 Asteroide Primario (Hierro) · Isla Criogénica (Hielo) · Anillo de Silicio (Silicio) · Cráter de Titanio (Titanio).
 12 recursos con silueta 3D única (InstancedMesh) y 25 estructuras:
 Logística: Riel Mk.I/Mk.II (mejora en sitio), Divisor, Clasificador (Filtro), Mezclador, Puente Magnético (hasta 4 celdas entre islas) y Silo Buffer (nivel físico en 3D).

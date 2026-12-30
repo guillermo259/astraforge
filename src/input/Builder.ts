@@ -40,6 +40,7 @@ export class Builder {
   private downClient = { x: 0, y: 0 };
   private rightDownClient = { x: 0, y: 0 };
   private lastDragCell: { x: number; z: number } | null = null;
+  private lastDragUpgraded = false;
   private selectStart: { x: number; z: number } | null = null;
   private keys = new Set<string>();
   private enabled = false;
@@ -190,6 +191,7 @@ export class Builder {
     this.dom.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
     this.dom.addEventListener('contextmenu', this.onContextMenu);
+    this.dom.addEventListener('pointerleave', this.onPointerLeave);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onBlur);
@@ -198,6 +200,10 @@ export class Builder {
   /** Keys released while the window is unfocused never send keyup */
   private onBlur = (): void => {
     this.keys.clear();
+  };
+
+  private onPointerLeave = (): void => {
+    this.onHover?.(null);
   };
 
   private onContextMenu = (e: MouseEvent): void => {
@@ -328,7 +334,7 @@ export class Builder {
       });
 
       // Handle drag-to-build
-      if (this.isLeftDown && (this.selectedType === 'rail' || this.selectedType === 'rail_mk2' || this.selectedType === 'solar' || this.selectedType === 'battery')) {
+      if (this.isLeftDown && ['rail', 'rail_mk2', 'extractor_mk2', 'solar', 'battery'].includes(this.selectedType)) {
         this.walkDrag(coord, (x, z) => this.handleDragStep(x, z));
       }
       return;
@@ -369,12 +375,18 @@ export class Builder {
       const dragDir = this.sim.getDragDirection(this.lastDragCell.x, this.lastDragCell.z, x, z);
       if (dragDir !== null) {
         this.direction = dragDir;
-        this.sim.orientRailCurve(this.lastDragCell.x, this.lastDragCell.z, null, dragDir);
+        // Upgrading in place keeps the line's original direction
+        if (!this.lastDragUpgraded) this.sim.orientRailCurve(this.lastDragCell.x, this.lastDragCell.z, dragDir);
       }
     }
-    const res = this.sim.placeBuilding(x, z, this.selectedType, this.direction);
+    // Dragging the Mk.II drill only upgrades: it never drops new drills along the path
+    const upgradeOnly = this.selectedType === 'extractor_mk2';
+    const res = upgradeOnly && this.sim.grid.getCell(x, z)?.building?.type !== 'extractor'
+      ? { ok: false }
+      : this.sim.placeBuilding(x, z, this.selectedType, this.direction);
+    this.lastDragUpgraded = Boolean(res.ok && 'upgraded' in res && res.upgraded);
     if (res.ok) {
-      if (res.upgraded) this.audio.playUpgrade();
+      if (this.lastDragUpgraded) this.audio.playUpgrade();
       else this.audio.playPlace(isRail);
     }
     this.lastDragCell = { x, z };
@@ -457,6 +469,7 @@ export class Builder {
         this.audio.playPlace(this.selectedType === 'rail' || this.selectedType === 'rail_mk2');
       }
       this.lastDragCell = coord;
+      this.lastDragUpgraded = Boolean(res.upgraded);
     } else if (res.reason && res.reason !== 'Celda ocupada' && res.reason !== 'Ya construido') {
       this.audio.playError();
       this.onToast?.('warning', 'No se pudo construir', res.reason);
@@ -602,6 +615,7 @@ export class Builder {
     this.dom.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
     this.dom.removeEventListener('contextmenu', this.onContextMenu);
+    this.dom.removeEventListener('pointerleave', this.onPointerLeave);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onBlur);

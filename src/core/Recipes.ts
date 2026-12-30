@@ -613,7 +613,7 @@ export const TIERS: readonly TierDef[] = [
     subtitle: 'Coloca un Extractor sobre Hierro, conéctalo a una Fundidora y entrega Lingotes al Hub.',
     unlocks: ['rail', 'extractor', 'smelter'],
     goals: [
-      { kind: 'deliver', resource: 'ingot', target: 10, label: 'Entregar Lingotes al Hub' },
+      { kind: 'deliver', resource: 'ingot', target: 60, label: 'Entregar Lingotes al Hub' },
     ],
     rewardCredits: 160,
     rewardMessage: 'Desbloqueado: Prensa Hidráulica, Divisor, Mezclador y Panel Solar.',
@@ -624,7 +624,7 @@ export const TIERS: readonly TierDef[] = [
     subtitle: 'Prensa Lingotes en Placas, paraleliza con Divisores y coloca Solares en el borde (+25%).',
     unlocks: ['press', 'splitter', 'merger', 'solar'],
     goals: [
-      { kind: 'deliver', resource: 'plate', target: 25, label: 'Entregar Placas Reforzadas' },
+      { kind: 'deliver', resource: 'plate', target: 300, label: 'Entregar Placas Reforzadas' },
       { kind: 'rate', resource: 'ingot', target: 22, sustainSeconds: 10, label: 'Ritmo de Lingotes/min (10 s)' },
     ],
     rewardCredits: 320,
@@ -637,9 +637,9 @@ export const TIERS: readonly TierDef[] = [
     unlocks: ['bridge', 'liquifier', 'battery', 'silo'],
     unlocksIsland: 'cryo',
     goals: [
-      { kind: 'deliver', resource: 'coolant', target: 32, label: 'Entregar Refrigerante' },
+      { kind: 'deliver', resource: 'coolant', target: 500, label: 'Entregar Refrigerante' },
       { kind: 'build', building: 'battery', target: 2, label: 'Baterías Iónicas activas' },
-      { kind: 'deliver', resource: 'plate', target: 75, label: 'Entregar Placas (Faro Etapa 1)' },
+      { kind: 'deliver', resource: 'plate', target: 400, label: 'Entregar Placas (Faro Etapa 1)' },
     ],
     rewardCredits: 580,
     rewardMessage: 'Nuevo Anillo de Silicio (oeste) + Riel Mk.II, Clasificador y Ensamblador.',
@@ -651,7 +651,7 @@ export const TIERS: readonly TierDef[] = [
     unlocks: ['rail_mk2', 'filter', 'assembler'],
     unlocksIsland: 'silicon',
     goals: [
-      { kind: 'deliver', resource: 'circuit', target: 35, label: 'Entregar Circuitos Ópticos' },
+      { kind: 'deliver', resource: 'circuit', target: 600, label: 'Entregar Circuitos Ópticos' },
       { kind: 'rate', resource: 'circuit', target: 16, sustainSeconds: 12, label: 'Ritmo de Circuitos/min (12 s)' },
       { kind: 'build', building: 'filter', target: 1, label: 'Instalar Clasificador (Filtro)' },
     ],
@@ -664,7 +664,7 @@ export const TIERS: readonly TierDef[] = [
     subtitle: 'Combina Lingotes y Refrigerante para Plasma, enciende un Reactor contra el eclipse y mejora extractores.',
     unlocks: ['synthesizer', 'reactor', 'extractor_mk2'],
     goals: [
-      { kind: 'deliver', resource: 'plasma', target: 40, label: 'Entregar Células de Plasma' },
+      { kind: 'deliver', resource: 'plasma', target: 700, label: 'Entregar Células de Plasma' },
       { kind: 'build', building: 'reactor', target: 1, label: 'Operar Reactor Criotérmico' },
       { kind: 'rate', resource: 'plasma', target: 18, sustainSeconds: 12, label: 'Ritmo de Plasma/min (12 s)' },
     ],
@@ -677,7 +677,7 @@ export const TIERS: readonly TierDef[] = [
     subtitle: 'Refina Obleas Cuánticas, gestiona la Escoria (Eyector/Reciclador) y acelera con Balizas.',
     unlocks: ['refinery', 'vent', 'recycler', 'overclocker', 'relay', 'shield'],
     goals: [
-      { kind: 'deliver', resource: 'wafer', target: 45, label: 'Entregar Obleas Cuánticas' },
+      { kind: 'deliver', resource: 'wafer', target: 600, label: 'Entregar Obleas Cuánticas' },
       { kind: 'build', building: 'shield', target: 1, label: 'Activar Escudo Deflector' },
       { kind: 'rate', resource: 'wafer', target: 16, sustainSeconds: 15, label: 'Ritmo de Obleas/min (15 s)' },
     ],
@@ -691,9 +691,9 @@ export const TIERS: readonly TierDef[] = [
     unlocks: ['drone_pad', 'starforge'],
     unlocksIsland: 'titanium',
     goals: [
-      { kind: 'deliver', resource: 'circuit', target: 110, label: 'Circuitos Ópticos (Faro Etapa 2)' },
-      { kind: 'deliver', resource: 'wafer', target: 110, label: 'Obleas Cuánticas (Faro Etapa 3)' },
-      { kind: 'deliver', resource: 'starcore', target: 25, label: 'Núcleos Estelares (Faro Final)' },
+      { kind: 'deliver', resource: 'circuit', target: 900, label: 'Circuitos Ópticos (Faro Etapa 2)' },
+      { kind: 'deliver', resource: 'wafer', target: 400, label: 'Obleas Cuánticas (Faro Etapa 3)' },
+      { kind: 'deliver', resource: 'starcore', target: 400, label: 'Núcleos Estelares (Faro Final)' },
       { kind: 'build', building: 'drone_pad', target: 1, label: 'Operar Plataforma Dron' },
     ],
     rewardCredits: 5000,
@@ -769,6 +769,13 @@ export const OVERCLOCKER_RADIUS = 2;
 export const RELAY_RADIUS = 3;
 export const SHIELD_RADIUS = 5;
 export const BRIDGE_MAX_SPAN = 4;
+/** Belt movement runs several times per tick so fast rails are not capped at 6 cells/s */
+export const BELT_SUBSTEPS = 4;
+export const REACTOR_FUEL_SECONDS = { coolant: 24, plasma: 48 } as const;
+export const TEMP_DEPOSIT_SPEED = 2;
+export const DRONE_BATCH_SIZE = 4;
+/** A partial drone batch leaves after waiting this long */
+export const DRONE_BATCH_WAIT = 7.5;
 
 export function getRecipeItemsPerMin(type: BuildingType): { inputs: Array<{ id: ResourceId; perMin: number }>; outputs: Array<{ id: ResourceId; perMin: number }> } {
   const meta = BUILDINGS[type];

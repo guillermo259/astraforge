@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { HUB_X, HUB_Z, ISLANDS, RESOURCES, SILO_CAPACITY } from '../core/Recipes.ts';
 import type { Simulation } from '../core/Simulation.ts';
-import { dirToYaw } from '../core/Types.ts';
+import { dirToYaw, railCurve } from '../core/Types.ts';
 import type { IslandId } from '../core/Types.ts';
 import {
   createBuildingMesh,
@@ -122,12 +122,14 @@ export class BuildingSync {
     for (const b of allBuildings) {
       aliveIds.add(b.id);
       let entry = this.buildingMeshes.get(b.id);
-      if (!entry || entry.type !== b.type) {
+      const curve = b.type === 'rail' || b.type === 'rail_mk2' ? railCurve(b.dir, b.inDir) : 0;
+      const shape = `${b.type}:${curve}`;
+      if (!entry || entry.type !== shape) {
         if (entry) {
           this.buildingsGroup.remove(entry.refs.group);
         }
-        const refs = createBuildingMesh(b.type);
-        entry = { refs, type: b.type };
+        const refs = createBuildingMesh(b.type, curve);
+        entry = { refs, type: shape };
         this.buildingMeshes.set(b.id, entry);
         this.buildingsGroup.add(refs.group);
       }
@@ -198,17 +200,17 @@ export class BuildingSync {
       if (b.damaged) {
         haloMat.color.setHex(0xef4444);
         haloMat.opacity = 0.55 + Math.sin(elapsed * 10) * 0.35;
-      } else if (b.status === 'low_power' || b.status === 'no_fuel') {
+      } else if (b.status === 'low_power') {
         haloMat.color.setHex(0xf59e0b);
         haloMat.opacity = 0.45 + Math.sin(elapsed * 5) * 0.25;
-      } else if (b.status === 'no_deposit' || b.status === 'no_edge') {
+      } else if (b.status === 'no_fuel') {
+        haloMat.color.setHex(0x3b82f6);
+        haloMat.opacity = 0.6 + Math.sin(elapsed * 5) * 0.25;
+      } else if (b.status === 'blocked' || b.status === 'no_deposit' || b.status === 'no_edge') {
         haloMat.color.setHex(0xef4444);
         haloMat.opacity = 0.55;
-      } else if (b.status === 'blocked' && b.type !== 'bridge') {
-        haloMat.color.setHex(0xf97316);
-        haloMat.opacity = 0.35;
       } else if (b.overclockBoost) {
-        haloMat.color.setHex(0xf43f5e);
+        haloMat.color.setHex(0xa855f7);
         haloMat.opacity = 0.25;
       } else {
         haloMat.opacity = 0;

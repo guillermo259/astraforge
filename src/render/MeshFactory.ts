@@ -205,6 +205,18 @@ export function createDepositMesh(resource: ResourceId, isTemp = false): THREE.G
   return g;
 }
 
+/** Flat annular sector centred on the origin of the XZ plane, sitting on y = 0 */
+function arcSlab(inner: number, outer: number, height: number, start: number): THREE.ExtrudeGeometry {
+  const end = start + Math.PI / 2;
+  const shape = new THREE.Shape();
+  shape.absarc(0, 0, outer, start, end, false);
+  shape.absarc(0, 0, inner, end, start, true);
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false, curveSegments: 8 });
+  geo.rotateX(Math.PI / 2);
+  geo.translate(0, height, 0);
+  return geo;
+}
+
 export interface BuildingMeshRefs {
   group: THREE.Group;
   spinner?: THREE.Object3D;
@@ -217,7 +229,7 @@ export interface BuildingMeshRefs {
   beaconBeam?: THREE.Mesh;
 }
 
-export function createBuildingMesh(type: BuildingType): BuildingMeshRefs {
+export function createBuildingMesh(type: BuildingType, curve: -1 | 0 | 1 = 0): BuildingMeshRefs {
   const g = new THREE.Group();
   const darkMetal = stdMat(0x283244, 0.52, 0.6);
   const slateBody = stdMat(0x3b475c, 0.5, 0.45);
@@ -225,7 +237,8 @@ export function createBuildingMesh(type: BuildingType): BuildingMeshRefs {
   const refs: BuildingMeshRefs = {
     group: g,
     statusHalo: new THREE.Mesh(
-      new THREE.RingGeometry(0.42, 0.49, 16),
+      // Wider than the machine bases so the warning colour stays visible around them
+      new THREE.RingGeometry(0.47, 0.6, 24),
       new THREE.MeshBasicMaterial({
         color: 0xf59e0b,
         transparent: true,
@@ -328,23 +341,47 @@ export function createBuildingMesh(type: BuildingType): BuildingMeshRefs {
     case 'rail':
     case 'rail_mk2': {
       const isMk2 = type === 'rail_mk2';
-      const bed = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.075, 1.0), darkMetal);
-      bed.position.y = 0.038;
-      bed.receiveShadow = true;
-      g.add(bed);
-
       const railColor = isMk2 ? 0xa78bfa : 0x38bdf8;
-      for (const sx of [-0.28, 0.28]) {
-        const railBar = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.11, 1.0), emissiveMat(railColor, isMk2 ? 1.5 : 0.9));
-        railBar.position.set(sx, 0.075, 0);
-        g.add(railBar);
+      const railMat = emissiveMat(railColor, isMk2 ? 1.5 : 0.9);
+
+      if (curve === 0) {
+        const bed = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.075, 1.0), darkMetal);
+        bed.position.y = 0.038;
+        bed.receiveShadow = true;
+        g.add(bed);
+        for (const sx of [-0.28, 0.28]) {
+          const railBar = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.11, 1.0), railMat);
+          railBar.position.set(sx, 0.075, 0);
+          g.add(railBar);
+        }
+        if (isMk2) {
+          const centerGlow = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.02, 0.94), emissiveMat(0x22d3ee, 1.4));
+          centerGlow.position.y = 0.08;
+          g.add(centerGlow);
+        }
+        addArrow(railColor, 0.095, 0.28);
+      } else {
+        // Quarter turn around the front corner on the feeding side
+        const start = curve === 1 ? Math.PI : -Math.PI / 2;
+        const addArc = (inner: number, outer: number, height: number, y: number, mat: THREE.Material) => {
+          const arc = new THREE.Mesh(arcSlab(inner, outer, height, start), mat);
+          arc.position.set(curve * 0.5, y, 0.5);
+          g.add(arc);
+          return arc;
+        };
+        addArc(0.17, 0.83, 0.075, 0, darkMetal).receiveShadow = true;
+        addArc(0.185, 0.255, 0.11, 0.02, railMat);
+        addArc(0.745, 0.815, 0.11, 0.02, railMat);
+        if (isMk2) addArc(0.44, 0.56, 0.02, 0.07, emissiveMat(0x22d3ee, 1.4));
+
+        const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.22, 3), emissiveMat(railColor, 1.35));
+        arrow.rotation.x = Math.PI / 2;
+        const holder = new THREE.Group();
+        holder.add(arrow);
+        holder.position.set(curve * 0.146, 0.095, 0.146);
+        holder.rotation.y = -curve * (Math.PI / 4);
+        g.add(holder);
       }
-      if (isMk2) {
-        const centerGlow = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.02, 0.94), emissiveMat(0x22d3ee, 1.4));
-        centerGlow.position.y = 0.08;
-        g.add(centerGlow);
-      }
-      addArrow(railColor, 0.095, 0.28);
       break;
     }
 

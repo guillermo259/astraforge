@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { Simulation } from '../core/Simulation.ts';
-import { ALL_RESOURCES, DIR_DX, DIR_DZ } from '../core/Types.ts';
+import { BELT_SUBSTEPS } from '../core/Recipes.ts';
+import { ALL_RESOURCES, DIR_DX, DIR_DZ, railCurve, rotateDirCCW } from '../core/Types.ts';
 import type { Building, ResourceId } from '../core/Types.ts';
 import { createResourceGeometry, createResourceMaterial } from './MeshFactory.ts';
 
@@ -28,8 +29,20 @@ export class ItemRenderer {
 
   private slotOffset(b: Building, slot: number): [number, number] {
     if (b.type === 'rail' || b.type === 'rail_mk2') {
-      const dist = slot === 0 ? -0.24 : 0.24;
-      return [DIR_DX[b.dir] * dist, DIR_DZ[b.dir] * dist];
+      const curve = railCurve(b.dir, b.inDir);
+      if (curve === 0) {
+        const dist = slot === 0 ? -0.24 : 0.24;
+        return [DIR_DX[b.dir] * dist, DIR_DZ[b.dir] * dist];
+      }
+      // Point on the quarter circle that joins the side edge to the front edge
+      const angle = (slot === 0 ? 0.26 : 0.74) * (Math.PI / 2);
+      const side = curve * 0.5 * (1 - Math.sin(angle));
+      const front = 0.5 * (1 - Math.cos(angle));
+      const sideDir = rotateDirCCW(b.dir);
+      return [
+        DIR_DX[sideDir] * side + DIR_DX[b.dir] * front,
+        DIR_DZ[sideDir] * side + DIR_DZ[b.dir] * front,
+      ];
     }
     return [0, 0];
   }
@@ -57,7 +70,7 @@ export class ItemRenderer {
         let x = b.x + curOx;
         let z = b.z + curOz;
 
-        if (it.movedTick === sim.simTick) {
+        if (Math.floor(it.movedTick / BELT_SUBSTEPS) === sim.simTick) {
           const prevB = sim.grid.getCell(it.prevX, it.prevZ)?.building;
           const [prevOx, prevOz] = prevB ? this.slotOffset(prevB, it.prevSlot) : [0, 0];
           const px = it.prevX + prevOx;

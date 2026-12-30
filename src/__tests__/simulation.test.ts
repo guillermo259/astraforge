@@ -3,6 +3,7 @@ import { Simulation } from '../core/Simulation.ts';
 import { encodeBlueprint, decodeBlueprint } from '../core/Blueprints.ts';
 import { computeOfflineProgress } from '../core/SaveSystem.ts';
 import { DAY_CYCLE_SECONDS, HUB_X, HUB_Z, TICK_RATE } from '../core/Recipes.ts';
+import { railCurve } from '../core/Types.ts';
 
 function advanceSeconds(sim: Simulation, seconds: number): void {
   const ticks = Math.round(seconds * TICK_RATE);
@@ -24,8 +25,8 @@ describe('Astraforge Simulation', () => {
     const sim = new Simulation();
     sim.placeBuilding(-2, 0, 'smelter', 1);
     sim.placeBuilding(-1, 0, 'rail', 1);
-    advanceSeconds(sim, 40);
-    expect(sim.tier).toBeGreaterThanOrEqual(1);
+    advanceSeconds(sim, 180);
+    expect(sim.tier).toBe(1);
     expect(sim.isBuildingUnlocked('press')).toBe(true);
     expect(sim.isBuildingUnlocked('solar')).toBe(true);
   });
@@ -147,6 +148,7 @@ describe('Astraforge Simulation', () => {
 
     sim.saveBlueprint('Mi Módulo', encodeBlueprint([{ dx: 0, dz: 0, type: 'rail', dir: 1 }]), 1);
     const bpCount = sim.blueprints.length;
+    sim.beaconComplete = true;
     sim.ascend();
     expect(sim.blueprints.length).toBe(bpCount);
     expect(sim.prestige.ascensions).toBe(1);
@@ -233,5 +235,94 @@ describe('Astraforge Simulation', () => {
 
     const code = encodeBlueprint([{ dx: 0, dz: 0, type: 'filter', dir: 1, filterResource: 'zzz' as never }]);
     expect(decodeBlueprint(code)![0].filterResource).toBeUndefined();
+  });
+
+  it('moves items twice as fast on Mk.II belts', () => {
+    const transit = (type: 'rail' | 'rail_mk2') => {
+      const sim = fullSim();
+      for (let x = -5; x <= 3; x++) sim.placeBuilding(x, -2, type, 1);
+      sim.placeBuilding(4, -2, 'silo', 1);
+      sim.tryAcceptItem(at(sim, -5, -2), 'iron', -6, -2, 1);
+      let ticks = 0;
+      while (!at(sim, 4, -2).siloCount && ticks < 1000) {
+        sim.step();
+        ticks++;
+      }
+      return ticks;
+    };
+    expect(transit('rail') / transit('rail_mk2')).toBeCloseTo(2, 0);
+  });
+
+  it('bends a belt that is fed from the side', () => {
+    const sim = fullSim();
+    sim.placeBuilding(1, 2, 'rail', 1);
+    sim.placeBuilding(2, 2, 'rail', 0);
+    expect(railCurve(at(sim, 2, 2).dir, at(sim, 2, 2).inDir)).not.toBe(0);
+    expect(railCurve(at(sim, 1, 2).dir, at(sim, 1, 2).inDir)).toBe(0);
+  });
+
+  it('waits for a batch of four before launching a drone', () => {
+    const sim = fullSim();
+    sim.placeBuilding(4, 0, 'drone_pad', 1);
+    for (let i = 0; i < 3; i++) sim.tryAcceptItem(at(sim, 4, 0), 'ingot', 3, 0, 1);
+    advanceSeconds(sim, 2);
+    expect(sim.drones).toHaveLength(0);
+    sim.tryAcceptItem(at(sim, 4, 0), 'ingot', 3, 0, 1);
+    sim.step();
+    expect(sim.drones[0].amount).toBe(4);
+  });
+
+  it('flags missing coolant and blocked outputs', () => {
+    const sim = fullSim();
+    sim.placeBuilding(2, 2, 'synthesizer', 1);
+    sim.placeBuilding(2, -2, 'extractor', 1);
+    sim.placeBuilding(3, -4, 'extractor', 1);
+    advanceSeconds(sim, 10);
+    expect(at(sim, 2, 2).status).toBe('no_fuel');
+    expect(at(sim, 3, -4).status).toBe('blocked');
+    expect(at(sim, 2, -2).status).toBe('no_deposit');
+  });
+
+  it('extracts twice as fast from a passing asteroid', () => {
+    const sim = fullSim();
+    const cell = sim.grid.getCell(2, 2)!;
+    cell.tempDeposit = 'iron';
+    cell.tempDepositTicks = 10000;
+    sim.placeBuilding(2, 2, 'extractor', 1);
+    sim.placeBuilding(3, 2, 'silo', 1);
+    sim.placeBuilding(3, -4, 'extractor', 1);
+    sim.placeBuilding(4, -4, 'silo', 1);
+    advanceSeconds(sim, 20);
+    expect(at(sim, 3, 2).processedCount + at(sim, 3, 2).siloCount).toBeGreaterThanOrEqual(
+      1.7 * (at(sim, 4, -4).processedCount + at(sim, 4, -4).siloCount),
+    );
+  });
+
+  it('walks every tier to the beacon, then allows Ascension', () => {
+    const sim = new Simulation();
+    sim.credits = 100000;
+    sim.settings.meteorEvents = false;
+    let spot = -6;
+    for (let guard = 0; guard < 10 && !sim.beaconComplete; guard++) {
+      expect(sim.ascend()).toBe(0);
+      const def = sim.currentTierDef;
+      def.goals.forEach((goal, i) => {
+        // Quotas only count what arrives during their own tier
+        if (goal.kind === 'deliver') {
+          expect(sim.getGoalProgress(i).current).toBe(0);
+          sim.lifetimeDelivered[goal.resource!] += goal.target;
+        }
+        if (goal.kind === 'build') {
+          for (let n = 0; n < goal.target; n++) sim.placeBuilding(spot++, 5, goal.building!, 1);
+        }
+        if (goal.kind === 'rate') {
+          for (let n = 0; n < 40; n++) sim.stats.recordDelivery(sim.simTime, goal.resource!, 1);
+        }
+      });
+      advanceSeconds(sim, 20);
+    }
+    expect(sim.beaconComplete).toBe(true);
+    expect(sim.beaconStage).toBe(4);
+    expect(sim.ascend()).toBeGreaterThan(0);
   });
 });

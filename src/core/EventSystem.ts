@@ -123,7 +123,7 @@ export class EventSystem {
         onNotify({
           kind: 'event',
           title: 'Asteroide de Paso',
-          message: `Un depósito temporal rico aterrizó en (${spawned.x}, ${spawned.z}) por 55 s.`,
+          message: `Un depósito temporal rico (extracción ×2) aterrizó en (${spawned.x}, ${spawned.z}) por 55 s.`,
         });
       } else {
         this.state.cooldown = 40;

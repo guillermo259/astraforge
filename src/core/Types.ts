@@ -16,6 +16,13 @@ export function rotateDirCCW(dir: Direction): Direction {
   return ((dir + 1) & 3) as Direction;
 }
 
+/** +1 when a belt is fed from its local +X side, -1 from local -X, 0 when straight */
+export function railCurve(dir: Direction, inDir: Direction | null): -1 | 0 | 1 {
+  if (inDir === rotateDirCCW(dir)) return 1;
+  if (inDir === rotateDirCW(dir)) return -1;
+  return 0;
+}
+
 export function dirFromDelta(dx: number, dz: number): Direction | null {
   if (dx === 0 && dz === 1) return 0;
   if (dx === 1 && dz === 0) return 1;
@@ -361,6 +368,8 @@ export interface SaveDataV1 {
   beaconComplete: boolean;
   goalSustainTimers: number[];
   lifetimeDelivered: Record<ResourceId, number>;
+  /** Lifetime deliveries when the current tier started; quotas count from here */
+  tierBaseline?: Record<ResourceId, number>;
   stockpile: Record<ResourceId, number>;
   measuredRates: Record<ResourceId, number>;
   lastEfficiency: number;
