@@ -152,4 +152,86 @@ describe('Astraforge Simulation', () => {
     expect(sim.prestige.ascensions).toBe(1);
     expect(sim.prestige.aetherCores).toBeGreaterThanOrEqual(1);
   });
+
+  const fullSim = () => {
+    const sim = new Simulation();
+    sim.tier = 6;
+    sim.grid.setUnlockedByTier(6);
+    sim.credits = 10000;
+    return sim;
+  };
+  const at = (sim: Simulation, x: number, z: number) => sim.grid.getCell(x, z)!.building!;
+
+  it('refunds everything paid for an upgraded building, including through undo', () => {
+    const sim = fullSim();
+    sim.placeBuilding(2, 2, 'extractor', 1);
+    sim.placeBuilding(2, 2, 'extractor_mk2', 1);
+    expect(sim.credits).toBe(10000 - 90);
+    sim.undo();
+    expect(at(sim, 2, 2).type).toBe('extractor');
+    expect(sim.credits).toBe(10000 - 15);
+    sim.placeBuilding(2, 2, 'extractor_mk2', 1);
+    sim.removeBuilding(2, 2);
+    expect(sim.credits).toBe(10000);
+    sim.undo();
+    expect(sim.credits).toBe(10000 - 90);
+  });
+
+  it('bridges jump over a crossing belt', () => {
+    const sim = fullSim();
+    sim.placeBuilding(1, 3, 'rail', 2);
+    sim.placeBuilding(1, 2, 'rail', 2);
+    sim.placeBuilding(0, 2, 'bridge', 1);
+    expect(at(sim, 0, 2).bridgeTarget).toEqual({ x: 1, z: 2 });
+    sim.placeBuilding(2, 2, 'rail', 1);
+    expect(at(sim, 0, 2).bridgeTarget).toEqual({ x: 2, z: 2 });
+  });
+
+  it('never pushes splitter items back into the feeding belt', () => {
+    const sim = fullSim();
+    sim.placeBuilding(1, 1, 'rail', 0);
+    sim.placeBuilding(1, 2, 'splitter', 1);
+    sim.tryAcceptItem(at(sim, 1, 2), 'iron', 1, 1, 0);
+    advanceSeconds(sim, 2);
+    expect(at(sim, 1, 1).slots).toEqual([null, null]);
+  });
+
+  it('does not refill an empty reactor on reload', () => {
+    const sim = fullSim();
+    sim.placeBuilding(2, 2, 'reactor', 1);
+    advanceSeconds(sim, 40);
+    const loaded = new Simulation();
+    loaded.hydrate(sim.serialize(), false);
+    expect(at(loaded, 2, 2).fuelTicks).toBe(0);
+  });
+
+  it('keeps measured rates for offline progress right after a reload', () => {
+    const sim = new Simulation();
+    sim.placeBuilding(-2, 0, 'smelter', 1);
+    sim.placeBuilding(-1, 0, 'rail', 1);
+    advanceSeconds(sim, 45);
+    const save = sim.serialize();
+    const loaded = new Simulation();
+    loaded.hydrate(save, false);
+    advanceSeconds(loaded, 3);
+    expect(loaded.serialize().measuredRates.ingot).toBeGreaterThanOrEqual(save.measuredRates.ingot);
+  });
+
+  it('discards invalid values from imported saves and blueprints', () => {
+    const save = new Simulation().serialize();
+    save.buildings.push(
+      { x: 1, z: 1, type: 'silo', dir: 9 as never, siloResource: 'zzz' as never, siloCount: 5 },
+      { x: 2, z: 1, type: 'toString' as never, dir: 0 },
+    );
+    save.credits = '<b>' as never;
+    const loaded = new Simulation();
+    loaded.hydrate(save, false);
+    expect(at(loaded, 1, 1).dir).toBe(0);
+    expect(at(loaded, 1, 1).siloResource).toBeNull();
+    expect(loaded.grid.getCell(2, 1)!.building).toBeNull();
+    expect(loaded.credits).toBe(180);
+
+    const code = encodeBlueprint([{ dx: 0, dz: 0, type: 'filter', dir: 1, filterResource: 'zzz' as never }]);
+    expect(decodeBlueprint(code)![0].filterResource).toBeUndefined();
+  });
 });

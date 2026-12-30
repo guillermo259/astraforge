@@ -14,7 +14,7 @@ import {
 } from './Recipes.ts';
 import { Grid } from './Grid.ts';
 import { PowerNetwork } from './PowerNetwork.ts';
-import { StatsTracker } from './StatsTracker.ts';
+import { StatsTracker, WINDOW_SECONDS } from './StatsTracker.ts';
 import { EventSystem } from './EventSystem.ts';
 import { CommandHistory } from './CommandHistory.ts';
 import { createBuiltinBlueprints, decodeBlueprint } from './Blueprints.ts';
@@ -51,6 +51,21 @@ import type {
 function emptyResourceRecord(): Record<ResourceId, number> {
   const rec = {} as Record<ResourceId, number>;
   for (const r of ALL_RESOURCES) rec[r] = 0;
+  return rec;
+}
+
+function isResource(v: unknown): v is ResourceId {
+  return ALL_RESOURCES.includes(v as ResourceId);
+}
+
+/** Saves can be hand-edited or shared, so every numeric field is checked on load */
+function num(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function resourceRecord(source: Partial<Record<ResourceId, number>> | undefined): Record<ResourceId, number> {
+  const rec = emptyResourceRecord();
+  for (const r of ALL_RESOURCES) rec[r] = num(source?.[r]);
   return rec;
 }
 
@@ -105,6 +120,9 @@ export class Simulation {
   private nextItemId = 1;
   private nextDroneId = 1;
   private wasEclipseWithBattery = false;
+  /** Rates from the loaded save, kept until the stats window refills */
+  private carriedRates = emptyResourceRecord();
+  private carriedRatesUntil = 0;
   private callbacks: SimCallbacks;
 
   constructor(callbacks: SimCallbacks = {}) {
@@ -190,6 +208,7 @@ export class Simulation {
       overclockBoost: false,
       droneCooldown: 0,
       processedCount: 0,
+      invested: BUILDINGS[type].cost,
     };
 
     cell.building = b;
@@ -241,13 +260,19 @@ export class Simulation {
 
     const cell = this.grid.getCell(x, z)!;
     const prev = cell.building
-      ? { type: cell.building.type, dir: cell.building.dir, filterResource: cell.building.filterResource }
+      ? {
+          type: cell.building.type,
+          dir: cell.building.dir,
+          filterResource: cell.building.filterResource,
+          invested: cell.building.invested,
+        }
       : null;
 
     if (check.upgrade && cell.building) {
       // Preserve items & facing direction when upgrading Mk.I -> Mk.II!
       const b = cell.building;
       this.credits -= BUILDINGS[type].cost;
+      b.invested += BUILDINGS[type].cost;
       b.type = type;
       b.damaged = false;
       this.unlockAchievement('mk2_upgrade');
@@ -314,7 +339,7 @@ export class Simulation {
   }
 
   private doesBuildingOutputToward(b: Building, travelDir: Direction): boolean {
-    if (b.type === 'hub' || b.type === 'vent' || b.type === 'solar' || b.type === 'battery' || b.type === 'relay' || b.type === 'shield' || b.type === 'overclocker') {
+    if (b.type === 'hub' || b.type === 'vent' || b.type === 'solar' || b.type === 'battery' || b.type === 'relay' || b.type === 'shield' || b.type === 'overclocker' || b.type === 'reactor' || b.type === 'drone_pad') {
       return false;
     }
     if (b.type === 'splitter') {
@@ -340,12 +365,24 @@ export class Simulation {
         const target = this.grid.getCell(tx, tz);
         if (!target || !this.grid.isCellUnlocked(tx, tz)) continue;
         if (target.building && target.building.type !== 'solar' && target.building.type !== 'battery' && target.building.type !== 'relay' && target.building.type !== 'shield' && target.building.type !== 'overclocker') {
-          b.bridgeTarget = { x: tx, z: tz };
-          b.bridgeSpan = dist;
-          break;
+          const crossing = this.isCrossingRail(target.building, b.dir);
+          // A crossing belt is only the target when nothing lies beyond it
+          if (!crossing || !b.bridgeTarget) {
+            b.bridgeTarget = { x: tx, z: tz };
+            b.bridgeSpan = dist;
+          }
+          if (!crossing) break;
         }
       }
     }
+  }
+
+  /** A belt running perpendicular to `dir` that is already fed from behind */
+  private isCrossingRail(b: Building, dir: Direction): boolean {
+    if (b.type !== 'rail' && b.type !== 'rail_mk2') return false;
+    if (b.dir === dir || b.dir === oppositeDir(dir)) return false;
+    const feeder = this.grid.getNeighbor(b.x, b.z, oppositeDir(b.dir))?.building;
+    return Boolean(feeder && this.doesBuildingOutputToward(feeder, b.dir));
   }
 
   removeBuilding(x: number, z: number, recordHistory = true): boolean {
@@ -354,9 +391,9 @@ export class Simulation {
     const b = cell.building;
     if (!BUILDINGS[b.type].removable) return false;
 
-    const prev = { type: b.type, dir: b.dir, filterResource: b.filterResource };
+    const prev = { type: b.type, dir: b.dir, filterResource: b.filterResource, invested: b.invested };
     // 100% refund encourages joyful refactoring!
-    this.credits += BUILDINGS[b.type].cost;
+    this.credits += b.invested;
     cell.building = null;
     this.recomputeNeighborCurves(x, z);
     this.recomputeBridges();
@@ -424,14 +461,24 @@ export class Simulation {
         if (this.removeBuilding(entry.x, entry.z, false)) applied++;
       } else {
         const cell = this.grid.getCell(entry.x, entry.z);
-        if (cell?.building && cell.building.type !== 'hub') {
-          this.credits += BUILDINGS[cell.building.type].cost;
+        const cur = cell?.building;
+        if (cur && BUILDINGS[cur.type].upgradesFrom === entry.prev.type) {
+          // Revert an upgrade in place so items on it survive
+          this.credits += cur.invested - entry.prev.invested;
+          cur.type = entry.prev.type;
+          cur.invested = entry.prev.invested;
+          applied++;
+          continue;
+        }
+        if (cell && cur && cur.type !== 'hub') {
+          this.credits += cur.invested;
           cell.building = null;
         }
-        const cost = BUILDINGS[entry.prev.type].cost;
+        const cost = entry.prev.invested;
         if (this.credits >= cost && cell) {
           this.credits -= cost;
-          this.placeBuildingRaw(entry.x, entry.z, entry.prev.type, entry.prev.dir, entry.prev.filterResource);
+          const b = this.placeBuildingRaw(entry.x, entry.z, entry.prev.type, entry.prev.dir, entry.prev.filterResource);
+          if (b) b.invested = cost;
           applied++;
         }
       }
@@ -784,6 +831,8 @@ export class Simulation {
       const idx = (b.rrIndex + i) % 3;
       const d = dirs[idx];
       const target = this.grid.getNeighbor(b.x, b.z, d)?.building;
+      // Never push back into a line that feeds this splitter
+      if (target && target.type !== 'splitter' && this.doesBuildingOutputToward(target, oppositeDir(d))) continue;
       if (target && this.tryAcceptItem(target, item.type, b.x, b.z, d)) {
         b.slots[0] = null;
         b.slots[1] = null;
@@ -1088,6 +1137,7 @@ export class Simulation {
 
     this.simTick = 0;
     this.simTime = 0;
+    this.carriedRatesUntil = 0;
     this.dayCycleTime = 14;
     this.tier = 0;
     this.beaconComplete = false;
@@ -1117,7 +1167,9 @@ export class Simulation {
       };
       if (b.damaged) sb.damaged = true;
       if (b.rrIndex) sb.rrIndex = b.rrIndex;
-      if (b.fuelTicks > 0) sb.fuelTicks = b.fuelTicks;
+      // An empty reactor must be saved too, or reloading refills its starter fuel
+      if (b.type === 'reactor' || b.fuelTicks > 0) sb.fuelTicks = b.fuelTicks;
+      if (b.invested !== BUILDINGS[b.type].cost) sb.invested = b.invested;
       if (b.processedCount > 0) sb.processedCount = b.processedCount;
       if (b.filterResource) sb.filterResource = b.filterResource;
       if (b.siloResource && b.siloCount > 0) {
@@ -1132,6 +1184,11 @@ export class Simulation {
       buildings.push(sb);
     }
 
+    const measuredRates = this.stats.getAllRatesPerMin(this.simTime);
+    if (this.simTime < this.carriedRatesUntil) {
+      for (const r of ALL_RESOURCES) measuredRates[r] = Math.max(measuredRates[r], this.carriedRates[r]);
+    }
+
     return {
       schemaVersion: 2,
       savedAt: Date.now(),
@@ -1143,7 +1200,7 @@ export class Simulation {
       goalSustainTimers: [...this.goalSustainTimers],
       lifetimeDelivered: { ...this.lifetimeDelivered },
       stockpile: { ...this.stockpile },
-      measuredRates: this.stats.getAllRatesPerMin(this.simTime),
+      measuredRates,
       lastEfficiency: this.powerSummary.efficiency,
       batteryStored: this.power.batteryStored,
       totalBuilt: this.totalBuilt,
@@ -1168,81 +1225,109 @@ export class Simulation {
     this.stats.reset();
     this.history.clear();
 
-    this.simTime = save.simTime ?? 0;
-    this.dayCycleTime = save.dayCycleTime ?? 14;
-    this.credits = save.credits ?? 180;
-    this.tier = Math.max(0, Math.min(TIERS.length - 1, save.tier ?? 0));
+    this.simTime = num(save.simTime);
+    this.dayCycleTime = num(save.dayCycleTime, 14);
+    this.credits = num(save.credits, 180);
+    this.tier = Math.max(0, Math.min(TIERS.length - 1, Math.trunc(num(save.tier))));
     this.beaconComplete = Boolean(save.beaconComplete);
     this.grid.setUnlockedByTier(this.tier);
-    this.goalSustainTimers = save.goalSustainTimers ?? new Array(this.currentTierDef.goals.length).fill(0);
-    this.lifetimeDelivered = { ...emptyResourceRecord(), ...save.lifetimeDelivered };
-    this.stockpile = { ...emptyResourceRecord(), ...save.stockpile };
-    this.totalBuilt = save.totalBuilt ?? 0;
-    this.totalPlayTime = save.totalPlayTime ?? 0;
-    this.power.batteryStored = save.batteryStored ?? 0;
+    this.goalSustainTimers = Array.isArray(save.goalSustainTimers)
+      ? save.goalSustainTimers.map((t) => num(t))
+      : new Array(this.currentTierDef.goals.length).fill(0);
+    this.lifetimeDelivered = resourceRecord(save.lifetimeDelivered);
+    this.stockpile = resourceRecord(save.stockpile);
+    this.carriedRates = resourceRecord(save.measuredRates);
+    this.carriedRatesUntil = this.simTime + WINDOW_SECONDS;
+    this.totalBuilt = num(save.totalBuilt);
+    this.totalPlayTime = num(save.totalPlayTime);
+    this.power.batteryStored = num(save.batteryStored);
     this.achievements = new Set(save.achievements ?? []);
     if (save.prestige) {
       this.prestige = {
-        ascensions: save.prestige.ascensions ?? 0,
-        aetherCores: save.prestige.aetherCores ?? 0,
-        totalAetherEarned: save.prestige.totalAetherEarned ?? 0,
+        ascensions: num(save.prestige.ascensions),
+        aetherCores: num(save.prestige.aetherCores),
+        totalAetherEarned: num(save.prestige.totalAetherEarned),
         upgrades: {
-          rail_speed: save.prestige.upgrades?.rail_speed ?? 0,
-          drill_speed: save.prestige.upgrades?.drill_speed ?? 0,
-          solar_yield: save.prestige.upgrades?.solar_yield ?? 0,
-          start_credits: save.prestige.upgrades?.start_credits ?? 0,
+          rail_speed: num(save.prestige.upgrades?.rail_speed),
+          drill_speed: num(save.prestige.upgrades?.drill_speed),
+          solar_yield: num(save.prestige.upgrades?.solar_yield),
+          start_credits: num(save.prestige.upgrades?.start_credits),
         },
       };
     }
-    this.settings = { ...this.settings, ...save.settings };
+    this.settings = {
+      muted: Boolean(save.settings?.muted ?? this.settings.muted),
+      volume: num(save.settings?.volume, this.settings.volume),
+      highQuality: Boolean(save.settings?.highQuality ?? this.settings.highQuality),
+      meteorEvents: Boolean(save.settings?.meteorEvents ?? this.settings.meteorEvents),
+      cameraHintDismissed: Boolean(save.settings?.cameraHintDismissed ?? this.settings.cameraHintDismissed),
+    };
     this.blueprints = [
       ...createBuiltinBlueprints(),
-      ...(save.blueprints ?? []).filter((b) => !b.builtin),
+      ...(save.blueprints ?? [])
+        .filter((b) => b && !b.builtin && typeof b.code === 'string')
+        .map((b) => ({
+          id: String(b.id),
+          name: String(b.name).slice(0, 32),
+          code: b.code,
+          createdAt: num(b.createdAt),
+          count: num(b.count),
+        })),
     ];
 
     let hasHub = false;
     for (const sb of save.buildings) {
-      if (!(sb.type in BUILDINGS)) continue;
-      const b = this.placeBuildingRaw(sb.x, sb.z, sb.type, sb.dir, sb.filterResource ?? null);
+      if (!sb || !Object.hasOwn(BUILDINGS, sb.type)) continue;
+      if (!Number.isInteger(sb.x) || !Number.isInteger(sb.z)) continue;
+      const dir = ([0, 1, 2, 3] as const).find((d) => d === sb.dir) ?? 0;
+      const filter = isResource(sb.filterResource) ? sb.filterResource : null;
+      const b = this.placeBuildingRaw(sb.x, sb.z, sb.type, dir, filter);
       if (!b) continue;
       if (b.type === 'hub') hasHub = true;
       b.damaged = Boolean(sb.damaged);
-      b.rrIndex = sb.rrIndex ?? 0;
-      if (typeof sb.fuelTicks === 'number') b.fuelTicks = sb.fuelTicks;
-      b.processedCount = sb.processedCount ?? 0;
-      if (sb.siloResource && sb.siloCount) {
+      b.rrIndex = Math.abs(Math.trunc(num(sb.rrIndex))) % 3;
+      b.fuelTicks = num(sb.fuelTicks, b.fuelTicks);
+      b.processedCount = num(sb.processedCount);
+      b.invested = num(sb.invested, b.invested);
+      if (isResource(sb.siloResource) && num(sb.siloCount) > 0) {
         b.siloResource = sb.siloResource;
-        b.siloCount = sb.siloCount;
+        b.siloCount = Math.min(SILO_CAPACITY, Math.trunc(num(sb.siloCount)));
       }
-      if (sb.inputBuffer) b.inputBuffer = { ...sb.inputBuffer };
-      if (sb.outputQueue) b.outputQueue = [...sb.outputQueue];
-      if (sb.slots) {
-        if (sb.slots[0]) b.slots[0] = this.newItem(sb.slots[0], b.x, b.z, 0);
-        if (sb.slots[1]) b.slots[1] = this.newItem(sb.slots[1], b.x, b.z, 1);
+      for (const r of ALL_RESOURCES) {
+        const n = num(sb.inputBuffer?.[r]);
+        if (n > 0) b.inputBuffer[r] = n;
+      }
+      if (Array.isArray(sb.outputQueue)) b.outputQueue = sb.outputQueue.filter(isResource);
+      for (const slot of [0, 1] as const) {
+        const res = sb.slots?.[slot];
+        if (isResource(res)) b.slots[slot] = this.newItem(res, b.x, b.z, slot);
       }
     }
     if (!hasHub) this.placeBuildingRaw(HUB_X, HUB_Z, 'hub', 0);
 
-    this.recomputeBridges();
+    // Curves first: bridge targeting depends on which belts are fed
     for (const b of this.grid.getAllBuildings()) {
       this.recomputeNeighborCurves(b.x, b.z);
     }
+    this.recomputeBridges();
 
-    let report: OfflineReport | null = null;
-    if (applyOffline) {
-      report = computeOfflineProgress(save, Date.now());
-      if (report) {
-        this.credits += report.creditsGained;
-        for (const [res, amt] of Object.entries(report.gained)) {
-          if (!amt) continue;
-          this.lifetimeDelivered[res as ResourceId] += amt;
-          this.stockpile[res as ResourceId] += amt;
-        }
-        this.offlineReport = report;
-      }
-    }
+    const report = applyOffline ? this.applyOfflineProgress(save) : null;
+    if (report) this.offlineReport = report;
 
     this.powerSummary = this.evaluatePower(0);
+    return report;
+  }
+
+  /** Credits the time elapsed since `save` was taken (reload or background tab) */
+  applyOfflineProgress(save: SaveDataV1, nowMs = Date.now()): OfflineReport | null {
+    const report = computeOfflineProgress(save, nowMs);
+    if (!report) return null;
+    this.credits += report.creditsGained;
+    for (const [res, amt] of Object.entries(report.gained)) {
+      if (!amt) continue;
+      this.lifetimeDelivered[res as ResourceId] += amt;
+      this.stockpile[res as ResourceId] += amt;
+    }
     return report;
   }
 
@@ -1260,6 +1345,9 @@ export class Simulation {
     this.power.batteryStored = 0;
     this.simTick = 0;
     this.simTime = 0;
+    this.carriedRatesUntil = 0;
+    this.offlineReport = null;
+    this.totalBuilt = 0;
     this.dayCycleTime = 14;
     this.totalPlayTime = 0;
     this.credits = 180;

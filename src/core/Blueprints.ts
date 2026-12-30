@@ -1,4 +1,5 @@
 import { BUILDINGS } from './Recipes.ts';
+import { ALL_RESOURCES } from './Types.ts';
 import type { BlueprintEntry, BuildingType, Direction, ResourceId, SavedBlueprint } from './Types.ts';
 
 const PREFIX = 'AF2:';
@@ -39,9 +40,9 @@ export function decodeBlueprint(code: string): BlueprintEntry[] | null {
     for (const row of raw.b) {
       if (!Array.isArray(row) || row.length < 4) continue;
       const [dx, dz, typeStr, dirNum, filterStr] = row;
-      if (typeof dx !== 'number' || typeof dz !== 'number') continue;
+      if (!Number.isFinite(dx) || !Number.isFinite(dz) || !Number.isFinite(dirNum)) continue;
       const type = typeStr as BuildingType;
-      if (!(type in BUILDINGS) || type === 'hub') continue;
+      if (!Object.hasOwn(BUILDINGS, type) || type === 'hub') continue;
       const dir = ((Math.round(dirNum) % 4) + 4) % 4 as Direction;
       const entry: BlueprintEntry = {
         dx: Math.round(dx),
@@ -49,7 +50,7 @@ export function decodeBlueprint(code: string): BlueprintEntry[] | null {
         type,
         dir,
       };
-      if (filterStr) entry.filterResource = filterStr as ResourceId;
+      if (ALL_RESOURCES.includes(filterStr as ResourceId)) entry.filterResource = filterStr as ResourceId;
       entries.push(entry);
     }
     return entries.length > 0 ? entries : null;

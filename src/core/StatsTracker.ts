@@ -7,7 +7,7 @@ interface DeliverySample {
   amount: number;
 }
 
-const WINDOW_SECONDS = 30;
+export const WINDOW_SECONDS = 30;
 const POWER_HISTORY_MAX = 60;
 
 export class StatsTracker {

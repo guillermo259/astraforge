@@ -160,6 +160,8 @@ export interface Building {
   overclockBoost: boolean;
   droneCooldown: number;
   processedCount: number;
+  /** Credits actually paid for this cell (base + upgrade); refunded in full on demolish */
+  invested: number;
 }
 
 export interface GridCell {
@@ -305,7 +307,7 @@ export interface SavedBlueprint {
 export interface CommandEntry {
   x: number;
   z: number;
-  prev: { type: BuildingType; dir: Direction; filterResource: ResourceId | null } | null;
+  prev: { type: BuildingType; dir: Direction; filterResource: ResourceId | null; invested: number } | null;
   next: { type: BuildingType; dir: Direction; filterResource: ResourceId | null } | null;
 }
 
@@ -340,6 +342,7 @@ export interface SerializedBuilding {
   rrIndex?: number;
   fuelTicks?: number;
   processedCount?: number;
+  invested?: number;
   filterResource?: ResourceId | null;
   siloResource?: ResourceId | null;
   siloCount?: number;

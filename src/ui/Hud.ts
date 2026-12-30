@@ -23,6 +23,10 @@ import type { Builder, HoverInfo } from '../input/Builder.ts';
 import type { SoundEngine } from '../audio/SoundEngine.ts';
 import { ICONS } from './Icons.ts';
 
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
 type DrawerTab = 'recipes' | 'stats' | 'blueprints' | 'achievements' | 'prestige' | 'settings';
 
 export class Hud {
@@ -33,6 +37,7 @@ export class Hud {
   private titleVisible = true;
   private hoverInfo: HoverInfo | null = null;
   private lastUiSync = 0;
+  private renderedHtml = new WeakMap<Element, string>();
 
   private titleEl!: HTMLElement;
   private topBarEl!: HTMLElement;
@@ -145,6 +150,23 @@ export class Hud {
     }
   }
 
+  /**
+   * Replaces an element's content only when it changed and nothing inside it is being
+   * pressed; swapping a button between mousedown and mouseup swallows the click.
+   * Returns true when new nodes were created and need listeners.
+   */
+  private setHtml(el: Element, html: string): boolean {
+    if (el.matches(':active') || this.renderedHtml.get(el) === html) return false;
+    this.renderedHtml.set(el, html);
+    el.innerHTML = html;
+    return true;
+  }
+
+  presentOfflineReport(report: OfflineReport): void {
+    if (this.titleVisible) this.sim.offlineReport = report;
+    else this.showOfflineModal(report);
+  }
+
   setHoverInfo(info: HoverInfo | null): void {
     this.hoverInfo = info;
     this.renderTooltip();
@@ -236,7 +258,7 @@ export class Hud {
       this.sim.saveBlueprint(nameInput.value, code, count);
       void navigator.clipboard?.writeText(code);
       this.closeModal();
-      this.notify({ kind: 'success', title: 'Blueprint guardado', message: `"${nameInput.value}" listo para pegar.` });
+      this.notify({ kind: 'success', title: 'Blueprint guardado', message: `"${escapeHtml(nameInput.value)}" listo para pegar.` });
       this.renderDrawer();
       this.onSaveNow?.();
     });
@@ -268,6 +290,7 @@ export class Hud {
     this.renderTopBar();
     this.renderObjective();
     this.renderEventBanner();
+    this.renderDock();
     if (this.drawerOpen && (this.drawerTab === 'stats' || this.drawerTab === 'prestige')) {
       this.renderDrawerContent();
     }
@@ -290,7 +313,7 @@ export class Hud {
     const mwClass = p.deficit ? 'stat-danger' : p.net >= 0 ? 'stat-ok' : 'stat-warn';
     const sunLabel = isEcl ? 'Eclipse' : this.sim.events.isSolarFlare ? 'Ráfaga ×2' : 'Sol';
 
-    this.topBarEl.innerHTML = `
+    const html = `
       <div class="bar-group">
         <span class="brand-chip">ASTRAFORGE</span>
         <div class="metric">
@@ -331,6 +354,7 @@ export class Hud {
         <button id="btn-drawer" class="icon-btn ${this.drawerOpen ? 'active' : ''}" title="Panel lateral">${ICONS.panel}</button>
       </div>
     `;
+    if (!this.setHtml(this.topBarEl, html)) return;
 
     this.topBarEl.querySelector('#btn-repair-all')?.addEventListener('click', () => {
       const n = this.sim.repairAll();
@@ -379,11 +403,12 @@ export class Hud {
     const totalRate = Math.round(this.statsSafeTotalRate());
 
     if (this.objectiveCollapsed) {
-      this.objectiveEl.innerHTML = `
+      const collapsed = `
         <button id="btn-toggle-obj" class="obj-collapsed-btn">
           <span>Tier ${def.tier}: ${def.name}</span>
           <span class="mono">${totalRate}/m</span>
         </button>`;
+      if (!this.setHtml(this.objectiveEl, collapsed)) return;
       this.objectiveEl.querySelector('#btn-toggle-obj')?.addEventListener('click', () => {
         this.objectiveCollapsed = false;
         this.renderObjective();
@@ -413,7 +438,7 @@ export class Hud {
       })
       .join('');
 
-    this.objectiveEl.innerHTML = `
+    const html = `
       <div class="obj-head">
         <div>
           <div class="obj-tier">Tier ${def.tier} · ${def.name}</div>
@@ -427,6 +452,7 @@ export class Hud {
         ${this.sim.beaconComplete ? '<span class="beacon-tag">Faro Completo</span>' : `<span class="reward-tag">+${def.rewardCredits} cr</span>`}
       </div>
     `;
+    if (!this.setHtml(this.objectiveEl, html)) return;
     this.objectiveEl.querySelector('#btn-toggle-obj')?.addEventListener('click', () => {
       this.objectiveCollapsed = true;
       this.renderObjective();
@@ -473,7 +499,7 @@ export class Hud {
       })
       .join('');
 
-    this.dockEl.innerHTML = `
+    const html = `
       <div class="dock-tabs">${tabsHtml}</div>
       <div class="dock-row">
         <div class="dock-items">${cardsHtml}</div>
@@ -485,6 +511,7 @@ export class Hud {
         </div>
       </div>
     `;
+    if (!this.setHtml(this.dockEl, html)) return;
 
     this.dockEl.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -605,7 +632,7 @@ export class Hud {
           ? ''
           : arr.map((v, i) => `${i === 0 ? 'M' : 'L'}${(i / (arr.length - 1)) * 280},${60 - (v / maxMW) * 54}`).join(' ');
 
-      content.innerHTML = `
+      const html = `
         <div class="dr-section-title">Ir a Isla</div>
         <div class="island-jumps">
           ${ISLANDS.map((isl) => {
@@ -636,6 +663,7 @@ export class Hud {
           }).join('')}
         </div>
       `;
+      if (!this.setHtml(content, html)) return;
       content.querySelectorAll<HTMLButtonElement>('.jump-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
           this.onFocusIsland?.(Number(btn.dataset.x), Number(btn.dataset.z), 16);
@@ -655,11 +683,11 @@ export class Hud {
           ${this.sim.blueprints
             .map(
               (bp) => `<div class="bp-card">
-                <div><strong>${bp.name}</strong><small>${bp.count} piezas${bp.builtin ? ' · Preset' : ''}</small></div>
+                <div><strong>${escapeHtml(bp.name)}</strong><small>${bp.count} piezas${bp.builtin ? ' · Preset' : ''}</small></div>
                 <div class="bp-btns">
-                  <button class="btn-xs" data-paste="${bp.id}">Pegar</button>
-                  <button class="btn-xs" data-copy="${bp.id}" title="Copiar AF2">${ICONS.copy}</button>
-                  ${bp.builtin ? '' : `<button class="btn-xs danger" data-del="${bp.id}">×</button>`}
+                  <button class="btn-xs" data-paste="${escapeHtml(bp.id)}">Pegar</button>
+                  <button class="btn-xs" data-copy="${escapeHtml(bp.id)}" title="Copiar AF2">${ICONS.copy}</button>
+                  ${bp.builtin ? '' : `<button class="btn-xs danger" data-del="${escapeHtml(bp.id)}">×</button>`}
                 </div>
               </div>`,
             )
@@ -694,7 +722,7 @@ export class Hud {
           const bp = this.sim.blueprints.find((b) => b.id === btn.dataset.copy);
           if (!bp) return;
           void navigator.clipboard?.writeText(bp.code);
-          this.notify({ kind: 'success', title: 'Copiado', message: `Código de "${bp.name}" copiado.` });
+          this.notify({ kind: 'success', title: 'Copiado', message: `Código de "${escapeHtml(bp.name)}" copiado.` });
         });
       });
       content.querySelectorAll<HTMLButtonElement>('[data-del]').forEach((btn) => {
@@ -710,7 +738,7 @@ export class Hud {
         const added = this.sim.importBlueprint(name || 'Importado', code);
         if (added) {
           this.audio.playUpgrade();
-          this.notify({ kind: 'success', title: 'Blueprint importado', message: `"${added.name}" añadido.` });
+          this.notify({ kind: 'success', title: 'Blueprint importado', message: `"${escapeHtml(added.name)}" añadido.` });
           this.renderDrawerContent();
           this.onSaveNow?.();
         } else {
@@ -739,7 +767,7 @@ export class Hud {
 
     if (this.drawerTab === 'prestige') {
       const pending = this.sim.getPendingAetherCores();
-      content.innerHTML = `
+      const html = `
         <div class="prestige-box">
           <div class="pr-stat"><span>Núcleos de Éter</span><strong class="amber">${this.sim.prestige.aetherCores}</strong></div>
           <div class="pr-stat"><span>Ascensiones</span><strong>${this.sim.prestige.ascensions}</strong></div>
@@ -760,6 +788,7 @@ export class Hud {
           }).join('')}
         </div>
       `;
+      if (!this.setHtml(content, html)) return;
       content.querySelector('#btn-ascend')?.addEventListener('click', () => {
         if (pending < 1) return;
         if (confirm(`¿Ascender ahora y ganar +${pending} Núcleo(s) de Éter? Se reiniciarán los edificios pero conservarás tus Blueprints.`)) {
@@ -851,7 +880,7 @@ export class Hud {
           return;
         }
         this.onApplyImportedSave?.(parsed);
-        this.notify({ kind: 'success', title: 'Partida cargada', message: `Tier ${parsed.tier} restaurado.` });
+        this.notify({ kind: 'success', title: 'Partida cargada', message: `Tier ${this.sim.tier} restaurado.` });
         this.renderAll();
       });
       content.querySelector('#set-reset')?.addEventListener('click', () => {

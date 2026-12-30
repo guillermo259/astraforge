@@ -192,7 +192,13 @@ export class Builder {
     this.dom.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
   }
+
+  /** Keys released while the window is unfocused never send keyup */
+  private onBlur = (): void => {
+    this.keys.clear();
+  };
 
   private onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
@@ -323,20 +329,16 @@ export class Builder {
 
       // Handle drag-to-build
       if (this.isLeftDown && (this.selectedType === 'rail' || this.selectedType === 'rail_mk2' || this.selectedType === 'solar' || this.selectedType === 'battery')) {
-        if (!this.lastDragCell || this.lastDragCell.x !== coord.x || this.lastDragCell.z !== coord.z) {
-          this.handleDragStep(coord.x, coord.z);
-        }
+        this.walkDrag(coord, (x, z) => this.handleDragStep(x, z));
       }
       return;
     }
 
     if (this.isLeftDown && this.mode === 'demolish') {
-      if (!this.lastDragCell || this.lastDragCell.x !== coord.x || this.lastDragCell.z !== coord.z) {
-        if (this.sim.removeBuilding(coord.x, coord.z)) {
-          this.audio.playDelete();
-        }
-        this.lastDragCell = { x: coord.x, z: coord.z };
-      }
+      this.walkDrag(coord, (x, z) => {
+        if (this.sim.removeBuilding(x, z)) this.audio.playDelete();
+        this.lastDragCell = { x, z };
+      });
     }
 
     this.onHover?.({
@@ -346,6 +348,20 @@ export class Builder {
       clientY: e.clientY,
     });
   };
+
+  /** Visits every cell between the last dragged one and `to`, since a fast pointer skips cells */
+  private walkDrag(to: { x: number; z: number }, visit: (x: number, z: number) => void): void {
+    if (!this.lastDragCell) {
+      visit(to.x, to.z);
+      return;
+    }
+    let { x, z } = this.lastDragCell;
+    while (x !== to.x || z !== to.z) {
+      if (Math.abs(to.x - x) >= Math.abs(to.z - z)) x += Math.sign(to.x - x);
+      else z += Math.sign(to.z - z);
+      visit(x, z);
+    }
+  }
 
   private handleDragStep(x: number, z: number): void {
     const isRail = this.selectedType === 'rail' || this.selectedType === 'rail_mk2';
@@ -588,5 +604,6 @@ export class Builder {
     this.dom.removeEventListener('contextmenu', this.onContextMenu);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onBlur);
   }
 }
